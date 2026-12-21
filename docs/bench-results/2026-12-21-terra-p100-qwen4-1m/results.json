@@ -87,11 +87,15 @@
     "draft_conf": 0.45
   },
   "files": [
-    "deploy/p100-qwen4-1m/qwen4-35b-q4kxl.docker.json",
+    "deploy/p100-qwen4-1m/qwen4-35b-q4kxl.docker.json.template",
+    "deploy/p100-qwen4-1m/render_config.py",
+    "deploy/p100-qwen4-1m/README.md",
     "deploy/p100-qwen4-1m/docker-compose.yml",
     "deploy/p100-qwen4-1m/Dockerfile",
     "deploy/p100-qwen4-1m/Dockerfile.builder",
+    "deploy/p100-qwen4-1m/.env.example",
     "deploy/p100-qwen4-1m/expert-profile-qwen4-40x256.trace.bin",
+    "do_build.sh",
     "P100-QWEN4-1M.md"
   ]
 }

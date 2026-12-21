@@ -1,9 +1,9 @@
 {
-  "exe": "/home/terra/Strata-qwen4/build-dec16-sm60/strata",
+  "exe": "{{STRATA_DIR}}/build-q4lite-sm60-clean/strata",
   "arch": "qwen4exp",
   "drafting": "dflash2",
   "dflash2": {
-    "pack": "/home/terra/strata-data/qwen4-35b-q4kxl/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
+    "pack": "{{DATA_DIR}}/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
     "family": "qwen4",
     "tap": "block-input"
   },
@@ -15,15 +15,15 @@
   ],
   "args": [
     "--pack",
-    "/home/terra/strata-data/qwen4-35b-q4kxl/packs/ud-q4kxl",
+    "{{DATA_DIR}}/packs/ud-q4kxl",
     "--native",
-    "/home/terra/strata-data/qwen4-35b-q4kxl/models/qwen4-35b-a3b-ud-q4kxl-trunk40.gguf",
+    "{{DATA_DIR}}/models/qwen4-35b-a3b-ud-q4kxl-trunk40.gguf",
     "--native-dense-gguf",
-    "/home/terra/strata-data/qwen4-35b-q4kxl/models/qwen4-35b-a3b-ud-q4kxl-trunk40.gguf",
+    "{{DATA_DIR}}/models/qwen4-35b-a3b-ud-q4kxl-trunk40.gguf",
     "--ple-gguf",
-    "/home/terra/strata-data/qwen4-35b-q4kxl/models/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+    "{{DATA_DIR}}/models/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file",
     "--expert-profile",
-    "/home/terra/strata-data/qwen4-35b-q4kxl/packs/expert-profile-qwen4-40x256.trace.bin",
+    "{{DATA_DIR}}/packs/expert-profile-qwen4-40x256.trace.bin",
     "--expert-profile-save",
     "/tmp/expert-profile-save-trace.bin",
     "--expert-cache",
@@ -45,13 +45,13 @@
     "--draft",
     "dflash2",
     "--draft-model",
-    "/home/terra/strata-data/qwen4-35b-q4kxl/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
+    "{{DATA_DIR}}/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
     "--draft-tap",
     "block-input",
     "--draft-fallback",
     "none",
     "--mtp-draft-vocab",
-    "/home/terra/Strata-qwen4/terminal/data/draft_vocab_en.bin",
+    "{{STRATA_DIR}}/terminal/data/draft_vocab_en.bin",
     "--spec",
     "8",
     "--draft-conf",
@@ -72,10 +72,10 @@
     "--aux-cpus",
     "auto"
   ],
-  "cwd": "/home/terra/Strata-qwen4",
-  "tokenizer": "/home/terra/strata-data/qwen4-35b-q4kxl/packs/ud-q4kxl/tokenizer",
+  "cwd": "{{STRATA_DIR}}",
+  "tokenizer": "{{DATA_DIR}}/packs/ud-q4kxl/tokenizer",
   "model_name": "Misia",
-  "log": "/home/terra/strata-data/qwen4-35b-q4kxl/qwen4-35b-q4kxl.log",
+  "log": "{{DATA_DIR}}/qwen4-35b-q4kxl.log",
   "lib_dirs": [
     "/usr/local/cuda/bin",
     "/usr/local/cuda/lib64"
@@ -85,9 +85,9 @@
   "gpu": 0,
   "gpus_asked": true,
   "vision": {
-    "exe": "/home/terra/Strata-qwen4/build-vision/bin/strata-vision",
-    "mmproj": "/home/terra/strata-data/qwen4-35b-q4kxl/models/mmproj-F16.gguf",
-    "model": "/home/terra/strata-data/qwen4-35b-q4kxl/models/qwen4-35b-a3b-ud-q4kxl-trunk40.gguf",
+    "exe": "{{STRATA_DIR}}/build-vision/bin/strata-vision",
+    "mmproj": "{{DATA_DIR}}/models/mmproj-F16.gguf",
+    "model": "{{DATA_DIR}}/models/qwen4-35b-a3b-ud-q4kxl-trunk40.gguf",
     "gpu": false,
     "max_tokens": 768,
     "threads": 20
@@ -164,7 +164,7 @@
     "STRATA_EMB_REUSE_ACCOUNT": "1",
     "STRATA_REFILL_DEFER": "1"
   },
-  "api_key": "REPLACE_WITH_YOUR_API_KEY",
+  "api_key": "{{API_KEY}}",
   "host": "0.0.0.0",
   "sampling": {
     "temperature": 0.35,

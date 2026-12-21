@@ -90,14 +90,29 @@ install newer CMake in the builder or set `CMAKE_BIN` to e.g. the pip-installed
 
 ## Run
 
-1. Copy `deploy/p100-qwen4-1m/` to your data dir and `cp .env.example .env`, setting
-   paths, `P100_UUID`, and a new `STRATA_API_KEY`.
-2. `qwen4-35b-q4kxl.docker.json` is the exact engine config; only `api_key` is
-   redacted. Edit absolute paths (`/home/terra/...`) to your `STRATA_DIR` / `DATA_DIR`.
-3. Build the images and `docker compose -f docker-compose.yml --env-file .env up -d`.
-   The compose file restricts the container to the P100 via `NVIDIA_VISIBLE_DEVICES`
-   and maps port 8081.
-4. Wait for health (`/v1/models`) - model load + expert cache fill takes a few minutes.
+Step-by-step commands for a fresh machine are in
+[`deploy/p100-qwen4-1m/README.md`](deploy/p100-qwen4-1m/README.md). In short:
+
+1. Clone the branch, then export absolute `STRATA_DIR` (the repo) and `DATA_DIR`
+   (where model files live).
+2. Build the two images from `deploy/p100-qwen4-1m/Dockerfile.builder` and
+   `Dockerfile`; create `.venv` and download + convert + pack the model files inside
+   the builder image; copy `deploy/p100-qwen4-1m/expert-profile-qwen4-40x256.trace.bin`
+   into `$DATA_DIR/packs/`.
+3. Run `bash do_build.sh` and build `strata-vision` (commands in the deploy README).
+4. Generate a new API key and render the config; no paths are hard-coded:
+   `python3 deploy/p100-qwen4-1m/render_config.py --strata-dir "$STRATA_DIR"
+   --data-dir "$DATA_DIR" --api-key "$STRATA_API_KEY"
+   --out "$DATA_DIR/qwen4-35b-q4kxl.docker.json"`.
+5. Write `.env` (`P100_UUID`, `STRATA_DIR`, `DATA_DIR`, `PORT`, `STRATA_API_KEY`) from
+   `.env.example` and run `docker compose --env-file .env up -d`.
+6. Wait for health (`/v1/models`) - model load + expert cache fill takes a few minutes.
+
+`qwen4-35b-q4kxl.docker.json.template` is the exact engine config with
+`{{STRATA_DIR}}`, `{{DATA_DIR}}` and `{{API_KEY}}` placeholders. The live terra
+tokenizer has a private identity chat template (`chat_template.jinja`) in its data
+pack; it is **not** in this repo, so a fresh pack uses the stock Qwen4 template
+(output persona may differ; speed is the same).
 
 Key config flags: `--prefill auto:32768 --max-context 1048576 --kv int8 --kv-resident
 20480 --ple-io ram --vram-reserve-mib 320 --pcie-frac 0 --spec 8 --draft-conf 0.45
@@ -106,7 +121,8 @@ Key config flags: `--prefill auto:32768 --max-context 1048576 --kv int8 --kv-res
 --aux-cpus auto`.
 
 The 67 environment switches are part of the result; the exact set is in
-`deploy/p100-qwen4-1m/qwen4-35b-q4kxl.docker.json`:
+`deploy/p100-qwen4-1m/qwen4-35b-q4kxl.docker.json.template` (and in the rendered
+config):
 
 ```json
 {
