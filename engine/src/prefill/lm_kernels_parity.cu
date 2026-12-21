@@ -6,19 +6,39 @@
 //                     second launch (deterministic)
 // Exit 0 pass, 1 fail, 77 no CUDA device (ctest SKIP_RETURN_CODE).
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
 
-constexpr int N = 2560;
+constexpr int N = strata::core::kCompiledGeometry.n_embd;
+constexpr int HC = strata::core::kCompiledGeometry.hc;
+constexpr int D = N * HC;
+constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;
+
+uint16_t f32_to_bf16_host(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 64u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+float bf16_to_f32_host(uint16_t h) {
+    uint32_t u = (uint32_t) h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
 
 bool ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) std::printf("FAIL: %s: %s\n", what, cudaGetErrorString(e));
@@ -143,6 +163,218 @@ void check_scatter(int64_t tokens, int64_t rows, int max_per_tok, uint32_t seed)
     cudaFree(d_ur);
 }
 
+#if !defined(__HIPCC__)
+void check_write_tok(int64_t T, int64_t ldx, uint32_t seed) {
+    std::mt19937 g(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> R0((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC), wn((size_t) D);
+    std::vector<uint16_t> wi((size_t) HC * D);
+    for (auto& x : R0) x = nd(g);
+    for (auto& x : bo) x = nd(g) * 0.5f;
+    for (auto& x : inj) x = nd(g) * 2.0f;
+    for (auto& x : wn) x = 0.5f + 0.25f * nd(g);
+    for (auto& x : wi) x = f32_to_bf16_host(nd(g) * 0.2f);
+    const float eps = 1e-6f;
+
+    float *d_Rref = dalloc<float>(R0.size()), *d_R1 = dalloc<float>(R0.size()), *d_R2 = dalloc<float>(R0.size());
+    float *d_bo = dalloc<float>(bo.size()), *d_inj = dalloc<float>(inj.size()), *d_wn = dalloc<float>(wn.size());
+    uint16_t* d_wi = dalloc<uint16_t>(wi.size());
+    float *d_rs_ref = dalloc<float>((size_t) T * HC), *d_rs1 = dalloc<float>((size_t) T * HC), *d_rs2 = dalloc<float>((size_t) T * HC);
+    uint16_t *d_x_ref = dalloc<uint16_t>((size_t) T * ldx), *d_x1 = dalloc<uint16_t>((size_t) T * ldx), *d_x2 = dalloc<uint16_t>((size_t) T * ldx);
+    float *d_in1 = dalloc<float>((size_t) T * HC), *d_in2 = dalloc<float>((size_t) T * HC);
+
+    up(d_Rref, R0); up(d_R1, R0); up(d_R2, R0);
+    up(d_bo, bo); up(d_inj, inj); up(d_wn, wn); up(d_wi, wi);
+    cudaMemset(d_x_ref, 0, (size_t) T * ldx * 2);
+    cudaMemset(d_x1, 0, (size_t) T * ldx * 2);
+    cudaMemset(d_x2, 0, (size_t) T * ldx * 2);
+
+    strata::prefill::gr_write(d_Rref, d_bo, d_inj, HC, T, nullptr);
+    strata::prefill::gr_norm_rs(d_Rref, d_wn, eps, d_rs_ref, d_x_ref, T, nullptr, nullptr, ldx, false);
+    strata::prefill::gr_write_norm_rs(d_R1, d_bo, d_inj, HC, d_wn, eps, d_rs1, d_x1, T, nullptr, nullptr, ldx, false);
+    const bool ok_i1 = strata::prefill::gr_write_norm_rs_inject(
+        d_R2, d_bo, d_inj, HC, d_wn, d_wi, eps, d_rs2, d_x2, d_in1, T, nullptr, nullptr, ldx, false);
+    std::vector<float> R_ref(R0.size()), R1(R0.size()), R2(R0.size());
+    std::vector<float> rs_ref((size_t) T * HC), rs1((size_t) T * HC), rs2((size_t) T * HC);
+    std::vector<uint16_t> x_ref((size_t) T * ldx), x1((size_t) T * ldx), x2((size_t) T * ldx);
+    std::vector<float> in1((size_t) T * HC), in2((size_t) T * HC);
+    ck(cudaDeviceSynchronize(), "write_tok sync1");
+    ck(cudaMemcpy(R_ref.data(), d_Rref, R0.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(R1.data(), d_R1, R0.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(R2.data(), d_R2, R0.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(rs_ref.data(), d_rs_ref, rs_ref.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(rs1.data(), d_rs1, rs1.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(rs2.data(), d_rs2, rs2.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(x_ref.data(), d_x_ref, x_ref.size() * 2, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(x1.data(), d_x1, x1.size() * 2, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(x2.data(), d_x2, x2.size() * 2, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(in1.data(), d_in1, in1.size() * 4, cudaMemcpyDeviceToHost), "dl");
+
+    up(d_R2, R0);
+    const bool ok_i2 = strata::prefill::gr_write_norm_rs_inject(
+        d_R2, d_bo, d_inj, HC, d_wn, d_wi, eps, d_rs2, d_x2, d_in2, T, nullptr, nullptr, ldx, false);
+    ck(cudaDeviceSynchronize(), "write_tok sync2");
+    ck(cudaMemcpy(in2.data(), d_in2, in2.size() * 4, cudaMemcpyDeviceToHost), "dl");
+
+    const bool bit_tok = std::memcmp(R_ref.data(), R1.data(), R0.size() * 4) == 0 &&
+                         std::memcmp(rs_ref.data(), rs1.data(), rs_ref.size() * 4) == 0 &&
+                         std::memcmp(x_ref.data(), x1.data(), x_ref.size() * 2) == 0;
+    const bool bit_inj = ok_i1 && ok_i2 &&
+                         std::memcmp(R_ref.data(), R2.data(), R0.size() * 4) == 0 &&
+                         std::memcmp(rs_ref.data(), rs2.data(), rs_ref.size() * 4) == 0 &&
+                         std::memcmp(x_ref.data(), x2.data(), x_ref.size() * 2) == 0 &&
+                         std::memcmp(in1.data(), in2.data(), in1.size() * 4) == 0;
+    double max_err = 0.0, max_val = 0.0;
+    for (int64_t t = 0; t < T; ++t) {
+        for (int j = 0; j < HC; ++j) {
+            double acc = 0.0;
+            for (int k = 0; k < D; ++k)
+                acc += (double) bf16_to_f32_host(x_ref[(size_t) t * ldx + k]) * (double) bf16_to_f32_host(wi[(size_t) j * D + k]);
+            max_err = std::max(max_err, std::fabs((double) in1[(size_t) t * HC + j] - acc));
+            max_val = std::max(max_val, std::fabs(acc));
+        }
+    }
+    const double rel = max_err / std::max(max_val, 1e-30);
+    const bool ok = bit_tok && bit_inj && rel < 1e-5;
+    std::printf("gr_write_tok+inj T=%-5lld ldx=%-5lld: bit_tok=%d bit_inj=%d inj_rel=%.2e %s\n",
+                (long long) T, (long long) ldx, (int) bit_tok, (int) bit_inj, rel, ok ? "ok" : "FAIL");
+    fails += ok ? 0 : 1;
+
+    cudaFree(d_Rref); cudaFree(d_R1); cudaFree(d_R2); cudaFree(d_bo); cudaFree(d_inj); cudaFree(d_wn); cudaFree(d_wi);
+    cudaFree(d_rs_ref); cudaFree(d_rs1); cudaFree(d_rs2); cudaFree(d_x_ref); cudaFree(d_x1); cudaFree(d_x2);
+    cudaFree(d_in1); cudaFree(d_in2);
+}
+
+void check_combine_write(int64_t T, int64_t ldx, uint32_t seed) {
+    std::mt19937 g(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int64_t rows = T * KU;
+    std::vector<float> Dm_f32((size_t) rows * N);
+    for (size_t i = 0; i < Dm_f32.size(); ++i) Dm_f32[i] = nd(g) * 0.5f;
+    std::vector<int32_t> slot((size_t) rows);
+    for (int64_t i = 0; i < rows; ++i) slot[(size_t) i] = (int32_t) i;
+    std::shuffle(slot.begin(), slot.end(), g);
+    std::vector<float> mw((size_t) rows), shared((size_t) T * N), sg((size_t) T);
+    std::vector<float> R0((size_t) T * D), inj((size_t) T * HC), wn((size_t) D);
+    std::vector<uint16_t> wi((size_t) HC * D);
+    for (auto& x : mw) x = std::fabs(nd(g)) * 0.2f;
+    for (auto& x : shared) x = nd(g) * 0.5f;
+    for (auto& x : sg) x = nd(g) * 2.0f;
+    for (auto& x : R0) x = nd(g);
+    for (auto& x : inj) x = nd(g) * 2.0f;
+    for (auto& x : wn) x = 0.5f + 0.25f * nd(g);
+    for (auto& x : wi) x = f32_to_bf16_host(nd(g) * 0.2f);
+    const float eps = 1e-6f;
+
+    float *d_Dm32 = dalloc<float>(Dm_f32.size()), *d_mw = dalloc<float>(mw.size());
+    int32_t* d_slot = dalloc<int32_t>(slot.size());
+    float *d_sh = dalloc<float>(shared.size()), *d_sg = dalloc<float>(sg.size());
+    float *d_bo_ref = dalloc<float>(shared.size());
+    float *d_Rref = dalloc<float>(R0.size()), *d_R1 = dalloc<float>(R0.size()), *d_R2 = dalloc<float>(R0.size());
+    float *d_inj = dalloc<float>(inj.size()), *d_wn = dalloc<float>(wn.size());
+    uint16_t* d_wi = dalloc<uint16_t>(wi.size());
+    float *d_rs_ref = dalloc<float>((size_t) T * HC), *d_rs1 = dalloc<float>((size_t) T * HC), *d_rs2 = dalloc<float>((size_t) T * HC);
+    uint16_t *d_x_ref = dalloc<uint16_t>((size_t) T * ldx), *d_x1 = dalloc<uint16_t>((size_t) T * ldx), *d_x2 = dalloc<uint16_t>((size_t) T * ldx);
+    float *d_in1 = dalloc<float>((size_t) T * HC), *d_in2 = dalloc<float>((size_t) T * HC);
+
+    up(d_Dm32, Dm_f32);
+    up(d_slot, slot); up(d_mw, mw); up(d_sh, shared); up(d_sg, sg);
+    up(d_Rref, R0); up(d_R1, R0); up(d_R2, R0);
+    up(d_inj, inj); up(d_wn, wn); up(d_wi, wi);
+    cudaMemset(d_x_ref, 0, (size_t) T * ldx * 2);
+    cudaMemset(d_x1, 0, (size_t) T * ldx * 2);
+    cudaMemset(d_x2, 0, (size_t) T * ldx * 2);
+
+    strata::prefill::moe_combine(d_Dm32, d_slot, d_mw, d_sh, d_sg, d_bo_ref, T, nullptr);
+    strata::prefill::gr_write(d_Rref, d_bo_ref, d_inj, HC, T, nullptr);
+    strata::prefill::gr_norm_rs(d_Rref, d_wn, eps, d_rs_ref, d_x_ref, T, nullptr, nullptr, ldx, false);
+
+    const bool ok1 = strata::prefill::gr_combine_f32_write_norm_rs(
+        d_R1, d_Dm32, d_slot, d_mw, d_sh, d_sg, d_inj, HC, d_wn, eps, d_rs1, d_x1, T, nullptr, nullptr, ldx, false);
+    const bool ok2 = strata::prefill::gr_combine_f32_write_norm_rs_inject(
+        d_R2, d_Dm32, d_slot, d_mw, d_sh, d_sg, d_inj, HC, d_wn, d_wi, eps, d_rs2, d_x2, d_in1, T, nullptr, nullptr, ldx, false);
+    ck(cudaDeviceSynchronize(), "combine_write sync1");
+
+    std::vector<float> R_ref(R0.size()), R1(R0.size()), R2(R0.size());
+    std::vector<float> rs_ref((size_t) T * HC), rs1((size_t) T * HC), rs2((size_t) T * HC);
+    std::vector<uint16_t> x_ref((size_t) T * ldx), x1((size_t) T * ldx), x2((size_t) T * ldx);
+    std::vector<float> in1((size_t) T * HC), in2((size_t) T * HC);
+    ck(cudaMemcpy(R_ref.data(), d_Rref, R0.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(R1.data(), d_R1, R0.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(R2.data(), d_R2, R0.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(rs_ref.data(), d_rs_ref, rs_ref.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(rs1.data(), d_rs1, rs1.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(rs2.data(), d_rs2, rs2.size() * 4, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(x_ref.data(), d_x_ref, x_ref.size() * 2, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(x1.data(), d_x1, x1.size() * 2, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(x2.data(), d_x2, x2.size() * 2, cudaMemcpyDeviceToHost), "dl");
+    ck(cudaMemcpy(in1.data(), d_in1, in1.size() * 4, cudaMemcpyDeviceToHost), "dl");
+
+    up(d_R2, R0);
+    const bool ok3 = strata::prefill::gr_combine_f32_write_norm_rs_inject(
+        d_R2, d_Dm32, d_slot, d_mw, d_sh, d_sg, d_inj, HC, d_wn, d_wi, eps, d_rs2, d_x2, d_in2, T, nullptr, nullptr, ldx, false);
+    ck(cudaDeviceSynchronize(), "combine_write sync2");
+    ck(cudaMemcpy(in2.data(), d_in2, in2.size() * 4, cudaMemcpyDeviceToHost), "dl");
+
+    const bool bit1 = ok1 &&
+                      std::memcmp(R_ref.data(), R1.data(), R0.size() * 4) == 0 &&
+                      std::memcmp(rs_ref.data(), rs1.data(), rs_ref.size() * 4) == 0 &&
+                      std::memcmp(x_ref.data(), x1.data(), x_ref.size() * 2) == 0;
+    const bool bit2 = ok2 && ok3 &&
+                      std::memcmp(R_ref.data(), R2.data(), R0.size() * 4) == 0 &&
+                      std::memcmp(rs_ref.data(), rs2.data(), rs_ref.size() * 4) == 0 &&
+                      std::memcmp(x_ref.data(), x2.data(), x_ref.size() * 2) == 0 &&
+                      std::memcmp(in1.data(), in2.data(), in1.size() * 4) == 0;
+    double max_err = 0.0, max_val = 0.0;
+    for (int64_t t = 0; t < T; ++t) {
+        for (int j = 0; j < HC; ++j) {
+            double acc = 0.0;
+            for (int k = 0; k < D; ++k)
+                acc += (double) bf16_to_f32_host(x_ref[(size_t) t * ldx + k]) * (double) bf16_to_f32_host(wi[(size_t) j * D + k]);
+            max_err = std::max(max_err, std::fabs((double) in1[(size_t) t * HC + j] - acc));
+            max_val = std::max(max_val, std::fabs(acc));
+        }
+    }
+    const double rel = max_err / std::max(max_val, 1e-30);
+    const bool ok = bit1 && bit2 && rel < 1e-5;
+    std::printf("gr_combine_write[f32 ] T=%-5lld ldx=%-5lld: bit=%d bit_inj=%d inj_rel=%.2e %s\n",
+                (long long) T, (long long) ldx, (int) bit1, (int) bit2, rel, ok ? "ok" : "FAIL");
+    fails += ok ? 0 : 1;
+
+    cudaFree(d_Dm32); cudaFree(d_mw); cudaFree(d_slot); cudaFree(d_sh); cudaFree(d_sg);
+    cudaFree(d_bo_ref); cudaFree(d_Rref); cudaFree(d_R1); cudaFree(d_R2); cudaFree(d_inj);
+    cudaFree(d_wn); cudaFree(d_wi); cudaFree(d_rs_ref); cudaFree(d_rs1); cudaFree(d_rs2);
+    cudaFree(d_x_ref); cudaFree(d_x1); cudaFree(d_x2); cudaFree(d_in1); cudaFree(d_in2);
+}
+
+void check_bf16_dot(int64_t T, uint32_t seed) {
+    std::mt19937 g(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> x16((size_t) T * N), w16((size_t) N);
+    for (auto& v : x16) v = f32_to_bf16_host(nd(g));
+    for (auto& v : w16) v = f32_to_bf16_host(nd(g) * 0.25f);
+    uint16_t *dx = dalloc<uint16_t>(x16.size()), *dw = dalloc<uint16_t>(w16.size());
+    float* dy = dalloc<float>((size_t) T);
+    up(dx, x16); up(dw, w16);
+    const bool ran = strata::prefill::bf16_dot_rows(dx, dw, dy, T, nullptr);
+    ck(cudaDeviceSynchronize(), "bf16_dot sync");
+    std::vector<float> got((size_t) T);
+    ck(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost), "bf16_dot dl");
+    double max_err = 0.0, max_ref = 0.0;
+    for (int64_t t = 0; t < T; ++t) {
+        double acc = 0.0;
+        for (int d = 0; d < N; ++d) acc += (double) bf16_to_f32_host(x16[(size_t) t * N + d]) * (double) bf16_to_f32_host(w16[(size_t) d]);
+        max_err = std::max(max_err, std::fabs((double) got[(size_t) t] - acc));
+        max_ref = std::max(max_ref, std::fabs(acc));
+    }
+    const double rel = max_err / std::max(max_ref, 1e-30);
+    const bool ok = ran && rel < 1e-5;
+    std::printf("bf16_dot_rows T=%-5lld: ran=%d rel=%.2e %s\n", (long long) T, (int) ran, rel, ok ? "ok" : "FAIL");
+    fails += ok ? 0 : 1;
+    cudaFree(dx); cudaFree(dw); cudaFree(dy);
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -160,6 +392,17 @@ int main() {
     check_scatter(4096, 5000, 8, 3);    // several sub-chunks of a super-chunk
     check_scatter(8192, 8192, 1, 4);    // every token once
     check_scatter(300, 2400, 8, 5);     // every token at its limit
+#if !defined(__HIPCC__)
+    check_write_tok(64, D, 11);
+    check_write_tok(513, D, 12);
+    check_write_tok(513, D + 64, 13);
+    check_write_tok(2048, D + 64, 14);
+    check_combine_write(64, D, 21);
+    check_combine_write(513, D + 64, 22);
+    check_combine_write(2048, D + 64, 23);
+    check_bf16_dot(64, 31);
+    check_bf16_dot(513, 32);
+#endif
     std::printf(fails == 0 ? "PASS\n" : "FAIL (%d)\n", fails);
     return fails == 0 ? 0 : 1;
 }

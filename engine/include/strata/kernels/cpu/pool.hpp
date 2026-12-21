@@ -269,6 +269,11 @@ public:
     /// (nt x n_embd, copied), all of them pick the same `top` experts not in VRAM (`res_row[e] >= 0`) by their votes
     /// over the tokens' top k, and each reads its static slices of those blobs.  The next batch of any kind stops it.
     void prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row);
+    /// Opt-in idle work (Basalt CpuWarm, STRATA_CPU_WARM): runs on parked workers between layer batches without
+    /// requiring static_slices_ (compatible with STRATA_POOL_DEP=1).
+    using IdleFn = void (*)(void* ctx, int job, int workers, const std::atomic<bool>& stop);
+    void idle_start(IdleFn fn, void* ctx, int jobs = 0);
+    void idle_stop();
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -392,6 +397,10 @@ private:
     int mode_ = 0;
     void (*range_fn_)(void*, int) = nullptr;
     void* range_ctx_ = nullptr;
+    IdleFn idle_fn_ = nullptr;
+    void* idle_ctx_ = nullptr;
+    bool idle_live_ = false;
+    alignas(64) std::atomic<bool> idle_halt_{false};
     int parts_a_ = 1, parts_b_ = 1;
     struct SplitBuf {
         alignas(64) float ff[FF];

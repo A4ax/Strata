@@ -21,6 +21,8 @@ void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                 uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);   // ldx: xn16's token stride (0 = 10240)
 /// gr_mix with xn recomputed from R, rs and w_norm exactly as gr_norm computes it (the same bits).
+void gr_mix_r_half_gate(const float* R, const float* rs, const float* w_norm, const uint16_t* gated_h, float* mixed,
+                        uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo);
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
@@ -32,6 +34,33 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);
+/// CUDA (`STRATA_PF_FUSE_COMBINE_WRITE=1`, opt-in on sm_60): 1-block-per-token fused write / MoE-combine+write.
+bool pf_fuse_combine_write_on();
+/// CUDA (`STRATA_PF_FUSE_INJECT=1`): gr_write_norm_rs + fused next-half HC inject dot product into inj_next_out [T, HC].
+bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                             const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
+                             int64_t T, void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0,
+                             bool f16img = false);
+/// CUDA (`STRATA_PF_FUSE_COMBINE_WRITE=1`): fused FP32 moe_combine + gr_write_norm_rs (eliminates bo DRAM round-trip).
+bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
+                                  const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                  float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
+                                  uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
+/// CUDA: gr_combine_f32_write_norm_rs + fused next-half HC inject dot product into inj_next_out [T, HC].
+bool gr_combine_f16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                                  const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                  const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
+                                  void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img);
+bool gr_combine_f16_write_norm_rs_inject(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                                         const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                         const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                         uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
+                                         uint16_t* xn16_lo, int64_t ldx, bool f16img);
+bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
+                                         const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                         const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                         uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
+                                         uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
 /// S23 (STRATA_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
 /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
 /// norm - one pass over R, the same bits as the three kernels.
@@ -95,10 +124,13 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
+void swiglu_interleaved_half(const uint16_t* gu, uint16_t* h16, int64_t n, void* stream);
 /// the Volta prompt experts: SwiGLU of gate/up rows (gate first, or interleaved) to FP16, saturated like swiglu_interleaved
 void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bool interleaved, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width 640)
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
+/// CUDA (`STRATA_PF_SG_DOT=1`, opt-in): y[t] = sum_{d=0..N-1} bf16(x16[t, d]) * bf16(w16[d]) in FP32 accumulate.
+bool bf16_dot_rows(const uint16_t* x16, const uint16_t* w16, float* y, int64_t T, void* stream);
 /// dst[i] = src[i] for n int32s, as a kernel: either side may be mapped host memory, and the copy never waits
 /// behind the copy engine's queue (the prompt path's grouping tables, while the expert stream fills it).
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);

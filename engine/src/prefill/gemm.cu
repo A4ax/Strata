@@ -763,6 +763,7 @@ Gemm::~Gemm() {
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
     delete static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
 #endif
+    if (handle_nows_) cublasDestroy((cublasHandle_t) handle_nows_);
     if (handle_) cublasDestroy((cublasHandle_t) handle_);
     if (tc_w_) cudaFree(tc_w_);
     if (tc_x_) cudaFree(tc_x_);
@@ -902,18 +903,38 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
 // Pascal (6.x) has no tensor cores and cuBLAS has no BF16 GEMM for it (#395, measured NOT_SUPPORTED on a P40): both
 // operands are widened to fp32 by an exact shift and the product is cublasSgemm with the same fp32 accumulator.
 namespace {
+__device__ __forceinline__ float bf16h_sat(float f) {
+    if (f > 65504.0f && !isinf(f)) return 65504.0f;
+    if (f < -65504.0f && !isinf(f)) return -65504.0f;
+    return f;
+}
+__device__ __forceinline__ uint32_t bf16x2_to_half2(uint32_t x) {
+    const float f0 = bf16h_sat(__uint_as_float(x << 16));
+    const float f1 = bf16h_sat(__uint_as_float(x & 0xFFFF0000u));
+    const __half2 h = __floats2half2_rn(f0, f1);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
 __global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, __half* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float f = __uint_as_float((uint32_t) in[i] << 16);
-        if (f > 65504.0f && !isinf(f)) f = 65504.0f;
-        else if (f < -65504.0f && !isinf(f)) f = -65504.0f;
-        out[i] = __float2half_rn(f);
+    if (i < n) out[i] = __float2half_rn(bf16h_sat(__uint_as_float((uint32_t) in[i] << 16)));
+}
+__global__ void bf16_to_f16_v8_kernel(const uint4* __restrict__ in, uint4* __restrict__ out, int64_t n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n8) {
+        const uint4 v = __ldg(in + i);
+        out[i] = make_uint4(bf16x2_to_half2(v.x), bf16x2_to_half2(v.y),
+                            bf16x2_to_half2(v.z), bf16x2_to_half2(v.w));
     }
 }
 void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t st) {
     if (n <= 0) return;
-    bf16_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, reinterpret_cast<__half*>(out), n);
+    if ((n & 7) == 0 && (((uintptr_t) in | (uintptr_t) out) & 15u) == 0) {
+        const int64_t n8 = n >> 3;
+        bf16_to_f16_v8_kernel<<<(unsigned) ((n8 + 255) / 256), 256, 0, st>>>(
+            reinterpret_cast<const uint4*>(in), reinterpret_cast<uint4*>(out), n8);
+    } else {
+        bf16_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, reinterpret_cast<__half*>(out), n);
+    }
 }
 #if defined(STRATA_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
 __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
@@ -1008,6 +1029,186 @@ bool dense_f32_on() {
 // columns), each from a T where the FP32 route (its conversions included) is the faster one or within ~7% of the FP16
 // call (the gate projection below ~1300 tokens, the 4096-column output projection near 4096) and well above the T
 // where the two stop agreeing bitwise.  Every other shape (a row slice of a weight too) keeps the FP16 call.
+// ---- Tesla P100 (sm_60 only), opt-in (STRATA_HGEMM_SM60=1|2|3): native 18.7 TFLOPS HFMA2 cublasHgemm ----------------
+__device__ unsigned long long g_hgemm_nonfinite_sm60 = 0;
+
+__global__ void widen_rows_f16_inplace_sm60(float* __restrict__ Y, int N, int ldy, int check_nf) {
+    float* row = Y + (int64_t) blockIdx.x * ldy;
+    const uint4* h4 = reinterpret_cast<const uint4*>(row);
+    float4* f4 = reinterpret_cast<float4*>(row);
+    const int n8 = N >> 3;
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+    uint4 v[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = tid + k * stride;
+        if (idx < n8) v[k] = h4[idx];
+    }
+    __syncthreads();
+    int bad = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = tid + k * stride;
+        if (idx < n8) {
+            const __half2* h2 = reinterpret_cast<const __half2*>(&v[k]);
+            const float2 a = __half22float2(h2[0]);
+            const float2 b = __half22float2(h2[1]);
+            const float2 c = __half22float2(h2[2]);
+            const float2 d = __half22float2(h2[3]);
+            if (check_nf) {
+                bad += (!isfinite(a.x)) + (!isfinite(a.y)) + (!isfinite(b.x)) + (!isfinite(b.y)) +
+                       (!isfinite(c.x)) + (!isfinite(c.y)) + (!isfinite(d.x)) + (!isfinite(d.y));
+            }
+            f4[2 * idx + 0] = make_float4(a.x, a.y, b.x, b.y);
+            f4[2 * idx + 1] = make_float4(c.x, c.y, d.x, d.y);
+        }
+    }
+    if (check_nf && bad) atomicAdd(&g_hgemm_nonfinite_sm60, (unsigned long long) bad);
+}
+
+template<int S>
+__global__ void reduce_half_sm60(const __half* __restrict__ partials, __half* __restrict__ Y, int N,
+                                 int64_t stride_h) {
+    const int row = blockIdx.x;
+    const int n8 = N >> 3;
+    uint4* dst = reinterpret_cast<uint4*>(Y + (int64_t) row * N);
+    for (int idx = threadIdx.x; idx < n8; idx += blockDim.x) {
+        float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const uint4 v = reinterpret_cast<const uint4*>(partials + s * stride_h + (int64_t) row * N)[idx];
+            const __half2* h2 = reinterpret_cast<const __half2*>(&v);
+            const float2 f0 = __half22float2(h2[0]), f1 = __half22float2(h2[1]);
+            const float2 f2 = __half22float2(h2[2]), f3 = __half22float2(h2[3]);
+            a[0] += f0.x; a[1] += f0.y; a[2] += f1.x; a[3] += f1.y;
+            a[4] += f2.x; a[5] += f2.y; a[6] += f3.x; a[7] += f3.y;
+        }
+        const __half2 h0 = __floats2half2_rn(a[0], a[1]), h1 = __floats2half2_rn(a[2], a[3]);
+        const __half2 h2 = __floats2half2_rn(a[4], a[5]), h3 = __floats2half2_rn(a[6], a[7]);
+        dst[idx] = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                              *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+    }
+}
+
+template<int S>
+__global__ void reduce_swiglu_sm60(const __half* __restrict__ partials, __half* __restrict__ Hh,
+                                   int64_t stride_h, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * 512) return;
+    const int64_t row = i >> 9;
+    const int k = (int) (i & 511);
+    float g = 0.0f, u = 0.0f;
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+        const uint32_t raw = reinterpret_cast<const uint32_t*>(partials + s * stride_h + row * 1024)[k];
+        g += __half2float(__ushort_as_half((uint16_t) (raw & 0xffffu)));
+        u += __half2float(__ushort_as_half((uint16_t) (raw >> 16)));
+    }
+    float h = g / (1.0f + __expf(-g)) * u;
+    if (!isnan(h)) h = fminf(fmaxf(h, -65504.0f), 65504.0f);
+    Hh[row * 512 + k] = __float2half_rn(h);
+}
+
+template<int S>
+__global__ void reduce_widen_sm60(const __half* __restrict__ partials, float* __restrict__ Y, int N, int ldy,
+                                  int64_t stride_h, int check_nf) {
+    const int row = blockIdx.x;
+    float4* dst4 = reinterpret_cast<float4*>(Y + (int64_t) row * ldy);
+    const int n8 = N >> 3;
+    int bad = 0;
+    for (int idx = threadIdx.x; idx < n8; idx += blockDim.x) {
+        float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 s1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const uint4* src4 = reinterpret_cast<const uint4*>(partials + s * stride_h + (int64_t) row * N);
+            const uint4 v = src4[idx];
+            const __half2* h2 = reinterpret_cast<const __half2*>(&v);
+            const float2 a = __half22float2(h2[0]);
+            const float2 b = __half22float2(h2[1]);
+            const float2 c = __half22float2(h2[2]);
+            const float2 d = __half22float2(h2[3]);
+            s0.x += a.x; s0.y += a.y; s0.z += b.x; s0.w += b.y;
+            s1.x += c.x; s1.y += c.y; s1.z += d.x; s1.w += d.y;
+        }
+        if (check_nf) {
+            bad += (!isfinite(s0.x)) + (!isfinite(s0.y)) + (!isfinite(s0.z)) + (!isfinite(s0.w)) +
+                   (!isfinite(s1.x)) + (!isfinite(s1.y)) + (!isfinite(s1.z)) + (!isfinite(s1.w));
+        }
+        dst4[2 * idx + 0] = s0;
+        dst4[2 * idx + 1] = s1;
+    }
+    if (check_nf && bad) atomicAdd(&g_hgemm_nonfinite_sm60, (unsigned long long) bad);
+}
+
+int hgemm_sm60_mode() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_HGEMM_SM60");
+        return v ? std::atoi(v) : 0;
+    }();
+    if (env <= 0 || current_cc() != 60) return 0;
+    return env;
+}
+
+int hgemm_sm60_check() {
+    static const int chk = [] {
+        const char* v = std::getenv("STRATA_HGEMM_CHECK");
+        const int on = v && std::atoi(v) != 0 ? 1 : 0;
+        if (on) {
+            std::atexit([] {
+                unsigned long long nf = 0;
+                if (cudaMemcpyFromSymbol(&nf, g_hgemm_nonfinite_sm60, sizeof nf) == cudaSuccess)
+                    std::fprintf(stderr, "prefill hgemm sm60: total non-finite FP16 outputs = %llu\n", nf);
+            });
+        }
+        return on;
+    }();
+    return chk;
+}
+
+bool hgemm_sm60_takes_dense(int mode, int64_t T, int64_t N, int64_t K) {
+    if (mode >= 1) {
+        if (K == 2560 && (N == 10240 || N == 12288 || N == 6144)) return T >= 128;
+        if (N == 2560 && (K == 6144 || K == 4096)) return T >= 256;
+        if (K == 2048 && (N == 8192 || N == 4096)) return T >= 128;                  // q4_lite GDN/QSA/gate
+        if (N == 2048 && K == 4096) return T >= 256;                                 // q4_lite Out proj
+    }
+    if (mode >= 3) {
+        if ((N == 320 && K == 10240) || (N == 10240 && K == 320)) return T >= 256;
+        if ((N == 256 && K == 8192) || (N == 8192 && K == 256)) return T >= 256;     // q4_lite HC down/up
+    }
+    return false;
+}
+
+int hgemm_sm60_moe_splitk(int mode, int64_t T, int64_t N, int64_t K) {
+    if (mode < 2) return 0;
+    auto env_s = [](const char* name, int dflt) {
+        static const int gu = [] { const char* v = std::getenv("STRATA_SPLITK_GU"); return v ? std::atoi(v) : -1; }();
+        static const int dn = [] { const char* v = std::getenv("STRATA_SPLITK_D"); return v ? std::atoi(v) : -1; }();
+        if (std::strcmp(name, "GU") == 0) return gu;
+        if (std::strcmp(name, "D") == 0) return dn;
+        return dflt;
+    };
+    if ((N == 1280 && K == 2560) || (N == 1024 && K == 2048)) {
+        const int ov = (N == 1024 && K == 2048) ? env_s("GU", -1) : -1;
+        if (ov >= 1 && ov <= 8 && (K % ov) == 0) return T < 48 ? 0 : ov;
+        if (T < 48) return 0;
+        if (T < 256) return 8;
+        if (T < 1024) return 4;
+        return 2;
+    }
+    if ((N == 2560 && K == 640) || (N == 2048 && K == 512)) {
+        const int ov = (N == 2048 && K == 512) ? env_s("D", -1) : -1;
+        if (ov >= 1 && ov <= 8 && (K % ov) == 0) return T < 48 ? 0 : ov;
+        if (T < 48) return 0;
+        if (T < 224) return 4;
+        if (T < 448) return 2;
+        return 1;
+    }
+    return 0;
+}
+
 int64_t dense_f32_min_t(int64_t N, int64_t K) {
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;
     if (K == 2560 && N == 6144) return 512;
@@ -1151,6 +1352,41 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
+
+bool Gemm::bf16_half_supported(int64_t N, int64_t K) const {
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    return current_cc() == 60 && bf16_path() == 2 &&
+           ((N == 8192 && K == 256) || (N == 256 && K == 8192));
+#else
+    (void) N; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::bf16_half(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K) {
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    if (T < 128 || !bf16_half_supported(N, K)) return false;
+    const int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
+    if (!grow(tc_w_, tc_w_elems_, N * K) || !grow(tc_x_, tc_x_elems_, x_rows * K)) return false;
+    bf16_to_f16(W, tc_w_, N * K, (cudaStream_t) stream_);
+    const __half ha1 = __float2half(1.0f), hb0 = __float2half(0.0f);
+    for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
+        const int64_t n = std::min<int64_t>(x_rows, T - t0);
+        const uint16_t* xp = X + t0 * K;
+        bf16_to_f16(xp, tc_x_, n * K, (cudaStream_t) stream_);
+        ck(cublasHgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) n, (int) K, &ha1,
+                       reinterpret_cast<const __half*>(tc_w_), (int) K,
+                       reinterpret_cast<const __half*>(tc_x_), (int) K, &hb0,
+                       reinterpret_cast<__half*>(Y + t0 * N), (int) N),
+           "cublasHgemm (bf16 HC FP16 out path)");
+    }
+    return true;
+#else
+    (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K;
+    return false;
+#endif
+}
+
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
     if (T <= 0 || N <= 0) return;
@@ -1199,6 +1435,42 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     constexpr bool kPascalPath = false;
 #endif
     if (const int path = K > 0 ? bf16_path() : 0; (path == 1 && N > 1 && beta == 0.0f) || (path == 2 && kPascalPath)) {
+#if defined(STRATA_EXPERIMENTAL_SM60)
+        // P100 (sm_60): the hyper-connection down/up BF16 projections through HFMA2 FP16 cublasHgemm.
+        // BF16 -> FP16 copies (exact for these small-magnitude weights/activations) + CUBLAS_COMPUTE_16F run at
+        // 12-15 TFLOPS here against cublasSgemm's 5-7 TFLOPS on the FP32 copies (measured on this P100).
+        if (path == 2 && beta == 0.0f && (ldx == 0 || ldx == K) && T >= 128 &&
+            ((N == 256 && K == 8192) || (N == 8192 && K == 256) ||
+             (K == 2048 && N >= 8 && N <= 512 && (N & 7) == 0))) {
+            int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
+            if (grow(tc_w_, tc_w_elems_, N * K) && grow(tc_x_, tc_x_elems_, x_rows * K)) {
+                static bool said_hc_fp16 = false;
+                if (!said_hc_fp16) {
+                    said_hc_fp16 = true;
+                    std::fprintf(stderr, "prefill gemm: P100 hyper-connection BF16 -> FP16 cublasHgemm active\\n");
+                }
+                bf16_to_f16(W, tc_w_, N * K, (cudaStream_t) stream_);
+                const __half ha1 = __float2half(1.0f), hb0 = __float2half(0.0f);
+                for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
+                    const int64_t n = std::min<int64_t>(x_rows, T - t0);
+                    const uint16_t* xp = X + t0 * K;
+                    if (!x_f16) {
+                        bf16_to_f16(xp, tc_x_, n * K, (cudaStream_t) stream_);
+                        xp = tc_x_;
+                    }
+                    ck(cublasHgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) n, (int) K, &ha1,
+                                   reinterpret_cast<const __half*>(tc_w_), (int) K,
+                                   reinterpret_cast<const __half*>(xp), (int) K, &hb0,
+                                   reinterpret_cast<__half*>(Y + t0 * ldy), (int) (2 * ldy)),
+                       "cublasHgemm (bf16 HC FP16 path)");
+                    const unsigned blk = (N <= 2048) ? 256u : 512u;
+                    widen_rows_f16_inplace_sm60<<<(unsigned) n, blk, 0, (cudaStream_t) stream_>>>(
+                        Y + t0 * ldy, (int) N, (int) ldy, hgemm_sm60_check());
+                }
+                return;
+            }
+        }
+#endif
         // FP16 (path 1) or FP32 (path 2, Pascal) copies of the weight and of X, converted in tiles.  Issue #1757: when
         // the buffers did not fit in the VRAM that was left (a stage of a layer split keeps ~100 MiB), this fell through
         // to the raw BF16 cuBLAS call, which a Pascal card answers with CUBLAS_STATUS_INTERNAL_ERROR (14).  Now the
@@ -1300,8 +1572,158 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
 
+void* Gemm::ensure_handle_nows() {
+    if (handle_nows_) return handle_nows_;
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    cublasHandle_t h0 = nullptr;
+    if (cublasCreate(&h0) == CUBLAS_STATUS_SUCCESS) {
+        note(cublasSetStream(h0, (cudaStream_t) stream_), "cublasSetStream (nows)");
+        note(cublasSetWorkspace(h0, nullptr, 0), "cublasSetWorkspace (nows)");
+        note(cublasSetMathMode(h0, CUBLAS_DEFAULT_MATH), "cublasSetMathMode (nows)");
+        handle_nows_ = h0;
+    }
+#endif
+    return handle_nows_;
+}
+
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
+    f16_impl(X, W, Y, T, N, K, ldy, beta, false);
+}
+
+bool Gemm::f16_half_supported(int64_t N, int64_t K) const {
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    return hgemm_sm60_mode() >= 1 && current_cc() == 60 &&
+           ((N == 1024 && K == 2048) || (N == 2048 && K == 512));
+#else
+    (void) N; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::f16_swiglu_half(const uint16_t* X, const uint16_t* W, uint16_t* Hh, int64_t T, int64_t N, int64_t K) {
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    if (T <= 0 || N != 1024 || K != 2048 || !f16_half_supported(N, K)) return false;
+    int S = hgemm_sm60_moe_splitk(hgemm_sm60_mode(), T, N, K);
+    if (S <= 1) return false;
+    cublasHandle_t h0 = (cublasHandle_t) ensure_handle_nows();
+    if (h0 == nullptr) return false;
+    const bool ws_ok = workspace_ != nullptr && (((uintptr_t) workspace_ & 15u) == 0);
+    while (S > 1 && (!ws_ok || (size_t) S * (size_t) N * (size_t) T * 2 > ws_bytes_)) S >>= 1;
+    if (S <= 1) return false;
+    const __half ha1 = __float2half(1.0f), hb0 = __float2half(0.0f);
+    const int64_t ks = K / S, stride_h = N * T;
+    ck(cublasHgemmStridedBatched(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) ks, &ha1,
+                                 reinterpret_cast<const __half*>(W), (int) K, (long long) ks,
+                                 reinterpret_cast<const __half*>(X), (int) K, (long long) ks, &hb0,
+                                 reinterpret_cast<__half*>(workspace_), (int) N, (long long) stride_h, S),
+       "cublasHgemmStridedBatched swiglu (STRATA_HGEMM_SM60)");
+    const int64_t total = T * (N / 2);
+    const unsigned grid = (unsigned) ((total + 255) / 256);
+    if (S == 8)
+        reduce_swiglu_sm60<8><<<grid, 256, 0, (cudaStream_t) stream_>>>(
+            reinterpret_cast<const __half*>(workspace_), reinterpret_cast<__half*>(Hh), stride_h, T);
+    else if (S == 4)
+        reduce_swiglu_sm60<4><<<grid, 256, 0, (cudaStream_t) stream_>>>(
+            reinterpret_cast<const __half*>(workspace_), reinterpret_cast<__half*>(Hh), stride_h, T);
+    else
+        reduce_swiglu_sm60<2><<<grid, 256, 0, (cudaStream_t) stream_>>>(
+            reinterpret_cast<const __half*>(workspace_), reinterpret_cast<__half*>(Hh), stride_h, T);
+    return true;
+#else
+    (void) X; (void) W; (void) Hh; (void) T; (void) N; (void) K;
+    return false;
+#endif
+}
+
+void Gemm::f16_half(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K) {
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    if (T <= 0 || N <= 0 || !f16_half_supported(N, K)) return;
+    const int hm = hgemm_sm60_mode();
+    const __half ha1 = __float2half(1.0f), hb0 = __float2half(0.0f);
+    cublasHandle_t h0 = (cublasHandle_t) ensure_handle_nows();
+    if (h0 == nullptr) return;
+    if (int S = hgemm_sm60_moe_splitk(hm, T, N, K); S > 1) {
+        const bool ws_ok = workspace_ != nullptr && (((uintptr_t) workspace_ & 15u) == 0);
+        while (S > 1 && (!ws_ok || (size_t) S * (size_t) N * (size_t) T * 2 > ws_bytes_)) S >>= 1;
+        if (S > 1) {
+            const int64_t ks = K / S, stride_h = N * T;
+            ck(cublasHgemmStridedBatched(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) ks, &ha1,
+                                         reinterpret_cast<const __half*>(W), (int) K, (long long) ks,
+                                         reinterpret_cast<const __half*>(X), (int) K, (long long) ks, &hb0,
+                                         reinterpret_cast<__half*>(workspace_), (int) N, (long long) stride_h, S),
+               "cublasHgemmStridedBatched half (STRATA_HGEMM_SM60)");
+            const unsigned threads = (unsigned) std::min<int64_t>(512, (((N >> 3) + 31) & ~31));
+            if (S == 8)
+                reduce_half_sm60<8><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
+                    reinterpret_cast<const __half*>(workspace_), reinterpret_cast<__half*>(Y), (int) N, stride_h);
+            else if (S == 4)
+                reduce_half_sm60<4><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
+                    reinterpret_cast<const __half*>(workspace_), reinterpret_cast<__half*>(Y), (int) N, stride_h);
+            else
+                reduce_half_sm60<2><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
+                    reinterpret_cast<const __half*>(workspace_), reinterpret_cast<__half*>(Y), (int) N, stride_h);
+            return;
+        }
+    }
+    cublasStatus_t st = cublasGemmEx(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &ha1, W, CUDA_R_16F,
+                                     (int) K, X, CUDA_R_16F, (int) K, &hb0, Y, CUDA_R_16F, (int) N,
+                                     CUBLAS_COMPUTE_16F, CUBLAS_GEMM_ALGO1);
+    if (st != CUBLAS_STATUS_SUCCESS)
+        st = cublasHgemm(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &ha1,
+                         reinterpret_cast<const __half*>(W), (int) K, reinterpret_cast<const __half*>(X), (int) K,
+                         &hb0, reinterpret_cast<__half*>(Y), (int) N);
+    ck(st, "cublasGemmEx/Hgemm half (STRATA_HGEMM_SM60)");
+#else
+    (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K;
+#endif
+}
+
+#if !defined(__HIPCC__)
+__global__ void f16_group_swiglu_kernel(const uint16_t* __restrict__ gu, uint16_t* __restrict__ h,
+                                       int rows, int n_ff) {
+    const int i = (int) ((size_t) blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= rows * n_ff) return;
+    const int r = i / n_ff, k = i - r * n_ff;
+    const uint32_t raw = reinterpret_cast<const uint32_t*>(gu)[(size_t) r * n_ff + k];
+    const float g = __half2float(__ushort_as_half((uint16_t) (raw & 0xffffu)));
+    const float u = __half2float(__ushort_as_half((uint16_t) (raw >> 16)));
+    float v = (g / (1.0f + __expf(-g))) * u;
+    if (!isnan(v)) v = fminf(fmaxf(v, -65504.0f), 65504.0f);
+    h[(size_t) r * n_ff + k] = __half_as_ushort(__float2half_rn(v));
+}
+#endif
+
+
+bool Gemm::f16_grouped_batched(const uint16_t* W, const uint16_t* X, uint16_t* Y, int L, int M, int tokens, int K) {
+#if defined(__HIPCC__)
+    (void) W; (void) X; (void) Y; (void) L; (void) M; (void) tokens; (void) K;
+    return false;
+#else
+    if (L <= 0 || M <= 0 || tokens <= 0 || K <= 0 || handle_ == nullptr) return false;
+    const __half a1 = __float2half(1.0f), b0 = __float2half(0.0f);
+    const cublasStatus_t st = cublasHgemmStridedBatched(
+        (cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, M, tokens, K, &a1,
+        reinterpret_cast<const __half*>(W), K, (long long) M * K,
+        reinterpret_cast<const __half*>(X), K, (long long) tokens * K,
+        &b0, reinterpret_cast<__half*>(Y), M, (long long) tokens * M, L);
+    if (st != CUBLAS_STATUS_SUCCESS) { (void) cudaGetLastError(); return false; }
+    return true;
+#endif
+}
+
+void Gemm::f16_group_swiglu(const uint16_t* gu, uint16_t* h, int rows, int n_ff) {
+#if defined(__HIPCC__)
+    (void) gu; (void) h; (void) rows; (void) n_ff;
+#else
+    if (rows <= 0 || n_ff <= 0) return;
+    const int total = rows * n_ff;
+    f16_group_swiglu_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(gu, h, rows, n_ff);
+#endif
+}
+
+void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                    float beta, bool from_native) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 #ifdef STRATA_USE_HIP
@@ -1327,6 +1749,70 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     }
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    // Tesla P100 (sm_60 only), opt-in STRATA_HGEMM_SM60=1|2|3: native 18.7 TFLOPS HFMA2 cublasHgemm
+    if (const int hm = beta == 0.0f ? hgemm_sm60_mode() : 0;
+        hm > 0 && N <= 16384 && (N & 7) == 0 && (ldy & 3) == 0 && ((uintptr_t) Y & 15u) == 0) {
+        const __half ha1 = __float2half(1.0f), hb0 = __float2half(0.0f);
+        if (!from_native) {
+            if (int S = hgemm_sm60_moe_splitk(hm, T, N, K); S > 0) {
+                if (cublasHandle_t h0 = (cublasHandle_t) ensure_handle_nows(); h0 != nullptr) {
+                    static bool said_moe = false;
+                    if (!said_moe) {
+                        said_moe = true;
+                        std::fprintf(stderr, "prefill gemm: Tesla P100 DMA-free Split-K HFMA2 MoE active (STRATA_HGEMM_SM60=%d)\n", hm);
+                    }
+                    const bool ws_ok = workspace_ != nullptr && (((uintptr_t) workspace_ & 15u) == 0);
+                    while (S > 1 && (!ws_ok || (size_t) S * (size_t) N * (size_t) T * 2 > ws_bytes_)) S >>= 1;
+                    if (S > 1) {
+                        const int64_t ks = K / S;
+                        const int64_t stride_h = N * T;
+                        ck(cublasHgemmStridedBatched(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) ks, &ha1,
+                                                     reinterpret_cast<const __half*>(W), (int) K, (long long) ks,
+                                                     reinterpret_cast<const __half*>(X), (int) K, (long long) ks, &hb0,
+                                                     reinterpret_cast<__half*>(workspace_), (int) N, (long long) stride_h, S),
+                           "cublasHgemmStridedBatched (STRATA_HGEMM_SM60)");
+                        const unsigned threads = (unsigned) std::min<int64_t>(512, (((N >> 3) + 31) & ~31));
+                        const int chk = hgemm_sm60_check();
+                        if (S == 8)
+                            reduce_widen_sm60<8><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
+                                reinterpret_cast<const __half*>(workspace_), Y, (int) N, (int) ldy, stride_h, chk);
+                        else if (S == 4)
+                            reduce_widen_sm60<4><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
+                                reinterpret_cast<const __half*>(workspace_), Y, (int) N, (int) ldy, stride_h, chk);
+                        else
+                            reduce_widen_sm60<2><<<(unsigned) T, threads, 0, (cudaStream_t) stream_>>>(
+                                reinterpret_cast<const __half*>(workspace_), Y, (int) N, (int) ldy, stride_h, chk);
+                        return;
+                    }
+                    cublasStatus_t st1 = cublasGemmEx(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &ha1, W,
+                                                      CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &hb0, Y, CUDA_R_16F,
+                                                      (int) (2 * ldy), CUBLAS_COMPUTE_16F, CUBLAS_GEMM_ALGO1);
+                    if (st1 != CUBLAS_STATUS_SUCCESS) {
+                        st1 = cublasHgemm(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &ha1,
+                                          reinterpret_cast<const __half*>(W), (int) K, reinterpret_cast<const __half*>(X),
+                                          (int) K, &hb0, reinterpret_cast<__half*>(Y), (int) (2 * ldy));
+                    }
+                    ck(st1, "cublasGemmEx/Hgemm f16 no-ws (STRATA_HGEMM_SM60)");
+                    const unsigned blk = (N <= 2048) ? 256u : 512u;
+                    widen_rows_f16_inplace_sm60<<<(unsigned) T, blk, 0, (cudaStream_t) stream_>>>(Y, (int) N, (int) ldy, hgemm_sm60_check());
+                    return;
+                }
+            }
+        } else if (T >= 128 || hgemm_sm60_takes_dense(hm, T, N, K)) {
+            static bool said_h = false;
+            if (!said_h) {
+                said_h = true;
+                std::fprintf(stderr, "prefill gemm: Tesla P100 native HFMA2 dense cublasHgemm + in-place widen active (STRATA_HGEMM_SM60=%d)\n", hm);
+            }
+            ck(cublasHgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &ha1,
+                           reinterpret_cast<const __half*>(W), (int) K, reinterpret_cast<const __half*>(X), (int) K, &hb0,
+                           reinterpret_cast<__half*>(Y), (int) (2 * ldy)),
+               "cublasHgemm (STRATA_HGEMM_SM60)");
+            const unsigned blk = (N <= 2048) ? 256u : 512u;
+            widen_rows_f16_inplace_sm60<<<(unsigned) T, blk, 0, (cudaStream_t) stream_>>>(Y, (int) N, (int) ldy, hgemm_sm60_check());
+            return;
+        }
+    }
     // Pascal, STRATA_DENSE_F32=1: cublasSgemm on FP32 copies (dense_f32_on above: where it is bitwise the FP16 call)
     if (const int64_t min_t = beta == 0.0f ? dense_f32_min_t(N, K) : 0; min_t > 0 && T >= min_t && dense_f32_on()) {
         const int64_t n_sl = (T * K + kXSliceElems - 1) / kXSliceElems;   // even slices of at most 64 MiB as fp32
@@ -1638,7 +2124,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             }
         }
         if (cw != nullptr) {
-            f16(X, cw, Y, T, N, K, ldy, beta);
+            f16_impl(X, cw, Y, T, N, K, ldy, beta, true);
             return;
         }
     }
@@ -1651,7 +2137,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
             strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
-            f16(X, scratch_, Y + r0, T, n, K, ldy, beta);
+            f16_impl(X, scratch_, Y + r0, T, n, K, ldy, beta, true);
         }
         // the side stream's next dequant into scratch_ waits for these slices' reads and writes of it
         if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
@@ -1668,13 +2154,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, s, side_stream_);
         (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) side_stream_);
         (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[side_cur_], 0);
-        f16(X, s, Y, T, N, K, ldy, beta);
+        f16_impl(X, s, Y, T, N, K, ldy, beta, true);
         (void) cudaEventRecord((cudaEvent_t) side_free_[side_cur_], (cudaStream_t) stream_);
         side_cur_ ^= 1;
         return;
     }
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
-    f16(X, scratch_, Y, T, N, K, ldy, beta);
+    f16_impl(X, scratch_, Y, T, N, K, ldy, beta, true);
 }
 
 }  // namespace strata::prefill

@@ -5777,9 +5777,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
     // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
+    static const bool gpu_zero_env = [] {
+        const char* z = std::getenv("STRATA_GPU_ZERO_HITS");
+        return z != nullptr && std::atoi(z) != 0;
+    }();
     static const bool device_plan = [] {
         const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
         const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+        if (gpu_zero_env) return p != nullptr && std::atoi(p) != 0;
         return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
     }();
     const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);

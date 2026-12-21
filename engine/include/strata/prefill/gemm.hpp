@@ -53,6 +53,18 @@ public:
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
 
+    /// P100 MoE shapes (N 1024 K 2048 / N 2048 K 512): Y[T, N] in FP16, no FP32 widen pass.
+    bool f16_half_supported(int64_t N, int64_t K) const;
+    void f16_half(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K);
+    /// P100 MoE gate/up (N 1024 K 2048, interleaved gate/up): split-K reduce + SwiGLU to FP16 Hh.
+    bool f16_swiglu_half(const uint16_t* X, const uint16_t* W, uint16_t* Hh, int64_t T, int64_t N, int64_t K);
+    /// P100 HC up (N 8192, K 256) and down (N 256, K 8192) BF16 -> FP16 GEMM with FP16 output.
+    bool bf16_half_supported(int64_t N, int64_t K) const;
+    bool bf16_half(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K);
+    /// P100 grouped expert GEMM: L matrices Y[l] = X[l] . W[l]^T, all in FP16 (bits), contiguous per batch.
+    bool f16_grouped_batched(const uint16_t* W, const uint16_t* X, uint16_t* Y, int L, int M, int tokens, int K);
+    void f16_group_swiglu(const uint16_t* gu, uint16_t* h, int rows, int n_ff);
+
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
     /// X's padded row stride, taken only by STRATA_PF_PAD's path (0 = K).
     /// On an MMQ build a beta = 0 product whose type is covered, whose K is a multiple of 256 values and whose matrix fits
@@ -81,7 +93,11 @@ public:
 
 private:
     void* handle_ = nullptr;
+    void* handle_nows_ = nullptr;
     void* stream_ = nullptr;
+    void* ensure_handle_nows();
+    void f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                  float beta, bool from_native);
     uint16_t* scratch_ = nullptr;
     int64_t scratch_elems_ = 0;
     void* workspace_ = nullptr;

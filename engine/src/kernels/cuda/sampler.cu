@@ -826,6 +826,8 @@ __global__ void coupled_penalize_kernel(float* __restrict__ logits, int nv, cons
     const SamplerParams p = *dp;
     const int h = strata::core::coupled_hist_len(p.penalty_last_n, cap);
     if (h <= 0) return;
+    const bool pres_only = (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f);
+    if (pres_only && p.penalty_present == 0.0f) return;
     const int* hrow = ring + strata::core::coupled_hist_start(cap, j, h);
     extern __shared__ unsigned int seen[];
     const int words = (nv + 31) / 32;
@@ -838,13 +840,61 @@ __global__ void coupled_penalize_kernel(float* __restrict__ logits, int nv, cons
         if (s < 0 || s >= nv) continue;
         const unsigned bit = 1u << (s & 31);
         if (atomicOr(&seen[s >> 5], bit) & bit) continue;
-        logits[s] = apply_penalties(logits[s], history_count(hrow, h, v), p);
+        logits[s] = pres_only ? (logits[s] - p.penalty_present)
+                              : apply_penalties(logits[s], history_count(hrow, h, v), p);
     }
 }
 
-/// The merge of `sampler_split_merge_kernel` (lists of `kpart` entries, the request's top_k taken from them), then
-/// `sampled_tail_warp` with the counter of the row that will verify this draft.  Lane 0 maps the pick to its token
-/// id, writes it and its probability, and appends it to the ring for the next draft's penalty window.
+/// Device-parameterised split stage 1 for coupled / probabilistic MTP drafts: reads the request's `top_k` from `*dp`
+/// on the device (e.g. k = 20 instead of hardcoded 64, ~3x faster per draft step), and writes each 4,096-logit block's
+/// top-k list at stride `kpart` in `cand`.  Penalties were already applied in place by `coupled_penalize_kernel`.
+__global__ void __launch_bounds__(kSplitWarps * 32)
+coupled_split_part_kernel(const float* __restrict__ logits, int n_vocab, const SamplerParams* __restrict__ dp,
+                          int kpart, int n_blocks, int2* __restrict__ cand) {
+    const int k = sampled_k(dp->top_k, n_vocab);
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int blo = (int) blockIdx.x * kSplitBlockSpan;
+    const int lo = blo + warp * kSplitWarpSpan;
+    float s[kSplitPerLane];
+#pragma unroll
+    for (int j = 0; j < kSplitPerLane; ++j) {
+        const int v = lo + 32 * j + lane;
+        s[j] = v < n_vocab ? logits[v] : __int_as_float(0xff800000);
+    }
+    __shared__ int2 wl[kSplitWarps][kSelMax];
+    float prev_v = __int_as_float(0x7f800000);
+    int prev_i = -1;
+    int i = 0;
+    for (; i < k; ++i) {
+        float b0 = __int_as_float(0xff800000), b1 = __int_as_float(0xff800000);
+        int i0 = n_vocab, i1 = n_vocab;
+#pragma unroll
+        for (int j = 0; j < kSplitPerLane; j += 2) {
+            const int v0 = lo + 32 * j + lane, v1 = v0 + 32;
+            const float x0 = s[j], x1 = s[j + 1];
+            if ((x0 < prev_v || (x0 == prev_v && v0 > prev_i)) && x0 > b0) { b0 = x0; i0 = v0; }
+            if ((x1 < prev_v || (x1 == prev_v && v1 > prev_i)) && x1 > b1) { b1 = x1; i1 = v1; }
+        }
+        take_first(b0, i0, b1, i1);
+        warp_first(b0, i0);
+        if (i0 >= n_vocab) break;
+        if (lane == 0) wl[warp][i] = make_int2(i0, __float_as_int(b0));
+        prev_v = b0;
+        prev_i = i0;
+    }
+    for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);
+    __syncthreads();
+    if (warp == 0) {
+        int2* dst = cand + (size_t) blockIdx.x * kpart;
+        warp_merge_lists(&wl[0][0], kSplitWarps, kSelMax, k, n_vocab, [&](int r, float v, int id) {
+            if (lane == 0) dst[r] = make_int2(id, __float_as_int(v));
+        });
+    }
+}
+
+/// The merge of `sampler_split_merge_kernel` (lists of `k` entries at stride `kpart`, the request's top_k taken from
+/// them), then `sampled_tail_warp` with the counter of the row that will verify this draft.  Lane 0 maps the pick to
+/// its token id, writes it and its probability, and appends it to the ring for the next draft's penalty window.
 __global__ void __launch_bounds__(32)
 coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kpart,
                      const SamplerParams* __restrict__ dp, const int* __restrict__ step_rec,
@@ -853,16 +903,19 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
     const int lane = (int) threadIdx.x;
     SamplerParams p = *dp;
     p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
-    const int k = sampled_k(p.top_k, nv);    // <= kpart: the first k of a union lie in the first k of each list
+    const int k = sampled_k(p.top_k, nv);    // <= kpart: each block wrote its first k entries at stride kpart
     __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
     __shared__ double ex[kSelMax];
     __shared__ int pick[1];
     __shared__ float prob[1];
-    for (int e = lane; e < n_blocks * kpart; e += 32) lists[e] = cand[e];
+    for (int e = lane; e < n_blocks * k; e += 32) {
+        const int b = e / k, r = e - b * k;
+        lists[e] = cand[(size_t) b * kpart + r];
+    }
     __syncwarp();
-    warp_merge_lists(lists, n_blocks, kpart, k, nv, [&](int i, float v, int id) {
+    warp_merge_lists(lists, n_blocks, k, k, nv, [&](int i, float v, int id) {
         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
@@ -955,9 +1008,12 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
     __shared__ double ex[kSelMax];
     __shared__ int pick[1];
     __shared__ float prob[1];
-    for (int e = lane; e < n_blocks * kpart; e += 32) lists[e] = cand[e];
+    for (int e = lane; e < n_blocks * k; e += 32) {
+        const int b = e / k, r = e - b * k;
+        lists[e] = cand[(size_t) b * kpart + r];
+    }
     __syncwarp();
-    warp_merge_lists(lists, n_blocks, kpart, k, nv, [&](int i, float v, int id) {
+    warp_merge_lists(lists, n_blocks, k, k, nv, [&](int i, float v, int id) {
         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
@@ -1342,6 +1398,14 @@ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapp
     coupled_check("coupled_draft_stage");
 }
 
+void coupled_draft_penalize(float* logits, int nv, const int32_t* id_to_sub, int id_vocab,
+                            const SamplerParams* params, const int32_t* ring, int cap, int j, void* stream) {
+    if (nv <= 0) return;
+    coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), (cudaStream_t) stream>>>(
+        logits, nv, id_to_sub, id_vocab, params, ring, cap, j);
+    coupled_check("coupled_draft_penalize");
+}
+
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                           void* scratch, int32_t* out_id, float* out_prob, void* stream) {
@@ -1354,10 +1418,9 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
                                                                                            id_vocab, params, ring, cap, j);
     coupled_check("coupled_penalize");
-    // the selection of the split sampler, unchanged: every 4,096-logit block's first `kpart` (the widest list,
-    // since the request's top_k is only known on the device), penalties already applied above
-    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
-        logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
+    // device-parameterised split stage 1: reads the request's top_k from *params (e.g. 20 instead of 64)
+    coupled_split_part_kernel<<<(unsigned) n_blocks, kSplitWarps * 32, 0, s>>>(
+        logits, nv, params, kpart, n_blocks, (int2*) scratch);
     coupled_check("coupled_draft split part");
     coupled_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, kpart, params, step_rec, sub_to_id, ring,
                                           cap, j, out_id, out_prob);
@@ -1423,8 +1486,8 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
                                                                                            id_vocab, params, ring, cap, j);
     coupled_check("spec_penalize");
-    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
-        logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
+    coupled_split_part_kernel<<<(unsigned) n_blocks, kSplitWarps * 32, 0, s>>>(
+        logits, nv, params, kpart, n_blocks, (int2*) scratch);
     coupled_check("spec_draft split part");
     spec_draft_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, kpart, params, step_rec, sub_to_id,
                                              ring, cap, j, out_id, out_prob,

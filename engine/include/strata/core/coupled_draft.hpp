@@ -78,6 +78,18 @@ inline bool coupled_draft_env() {
     return coupled_draft_state() || spec_prob_env();
 }
 
+/// STRATA_MTP_PENALTY=1 (opt-in): apply the request's sampling penalties (presence / frequency / repeat) in-place to
+/// MTP draft logits before argmax when coupled/probabilistic drafting is not active (e.g. instruct temp=0.7 with
+/// presence_penalty=1.5 below STRATA_SPEC_MIN_TEMP).  Zero extra CUDA graphs; greedy requests with no penalties are
+/// untouched.
+inline bool mtp_penalty_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_MTP_PENALTY");
+        return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
 inline void set_coupled_draft(bool on) {
     coupled_draft_state() = on;
 }

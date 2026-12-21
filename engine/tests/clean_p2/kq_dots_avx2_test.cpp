@@ -1,6 +1,7 @@
 // kq_dots_avx2_test: every token of the multi-token kernels (src/kernels/cpu/kq_dots_avx2.cpp) against the single-token Avx2 dot of the quant layer, bit for bit,
 // for n = 1, 2, 5, 8 tokens (and 3, 4, 6, 7, 9, 13 for the two groupable kernels) and nb = 1, 2, 7, 12 blocks, random rows and activations
 // (real quantiser output and raw random bytes, -128 included).
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +22,7 @@ int main(int argc, char** argv) {
     int fail = 0;
     struct K { const char* name; Type w; int wb, ab, elems; int maxnt; } ks[] = {
         {"q4_K x q8_K", Type::Q4_K, 144, 292, 256, 8},
+        {"q6_K x q8_K", Type::Q6_K, 210, 292, 256, 8},
         {"q5_1 x q8_1", Type::Q5_1, 24, 36, 32, 13},
         {"q8_0 x q8_0", Type::Q8_0, 34, 34, 32, 13},
     };
@@ -37,9 +39,13 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> w((size_t)nb * k.wb);
             for (auto& b : w) b = (uint8_t)rng();
             for (int b = 0; b < nb; ++b) {
-                put_half(&w[(size_t)b * k.wb], rand_half(rng, -10, 4));
-                if (k.w == Type::Q4_K) put_half(&w[(size_t)b * k.wb + 2], rand_half(rng, -10, 4));
-                if (k.w == Type::Q5_1) put_half(&w[(size_t)b * k.wb + 2], rand_half(rng, -10, 4));
+                if (k.w == Type::Q6_K) {
+                    put_half(&w[(size_t)b * k.wb + 208], rand_half(rng, -10, 4));
+                } else {
+                    put_half(&w[(size_t)b * k.wb], rand_half(rng, -10, 4));
+                    if (k.w == Type::Q4_K) put_half(&w[(size_t)b * k.wb + 2], rand_half(rng, -10, 4));
+                    if (k.w == Type::Q5_1) put_half(&w[(size_t)b * k.wb + 2], rand_half(rng, -10, 4));
+                }
             }
             std::vector<std::vector<uint8_t>> acts(nt, std::vector<uint8_t>((size_t)nb * k.ab));
             std::vector<const void*> ap(nt);
@@ -48,12 +54,12 @@ int main(int argc, char** argv) {
                     std::vector<float> x(n);
                     std::normal_distribution<float> nd(0.f, 1.f);
                     for (auto& v : x) v = nd(rng);
-                    act_kernel(k.w == Type::Q4_K ? Type::Q8_K : (k.w == Type::Q5_1 ? Type::Q8_1 : Type::Q8_0), Arith::Avx2)->fn(x.data(), acts[t].data(), n);
+                    act_kernel((k.w == Type::Q4_K || k.w == Type::Q6_K) ? Type::Q8_K : (k.w == Type::Q5_1 ? Type::Q8_1 : Type::Q8_0), Arith::Avx2)->fn(x.data(), acts[t].data(), n);
                 } else {
                     for (auto& b : acts[t]) b = (uint8_t)rng();
                     for (int b = 0; b < nb; ++b) {
                         uint8_t* p = &acts[t][(size_t)b * k.ab];
-                        if (k.w == Type::Q4_K) {
+                        if (k.w == Type::Q4_K || k.w == Type::Q6_K) {
                             const float d = std::ldexp(0.5f + (float)(rng() % 1000) / 1000.f, (int)(rng() % 12) - 12);
                             std::memcpy(p, &d, 4);
                             for (int g = 0; g < 16; ++g) { int16_t s = 0; for (int i = 0; i < 16; ++i) s = (int16_t)(s + (int8_t)p[4 + 16 * g + i]); std::memcpy(p + 260 + 2 * g, &s, 2); }
@@ -67,6 +73,7 @@ int main(int argc, char** argv) {
             }
             std::vector<float> res(nt, 0.f);
             if (k.w == Type::Q4_K) kq::q4k_dot((const block_q4_K*)w.data(), nb, ap.data(), nt, res.data());
+            else if (k.w == Type::Q6_K) kq::q6k_dot((const block_q6_K*)w.data(), nb, ap.data(), nt, res.data());
             else if (k.w == Type::Q5_1) kq::q5_1_dot_nt((const block_q5_1*)w.data(), nb, ap.data(), nt, res.data());
             else kq::q8_0_dot_nt((const block_q8_0*)w.data(), nb, ap.data(), nt, res.data());
             for (int t = 0; t < nt; ++t) {
@@ -80,6 +87,53 @@ int main(int argc, char** argv) {
         }
         printf("%s %-12s %ld token results: %ld mismatches\n", bad ? "FAIL" : "ok  ", k.name, total, bad);
         if (bad) ++fail;
+    }
+    {
+        const DotKernel* single = dot_kernel(Type::Q6_K, Arith::Avx2, Isa::Avx2);
+        const auto q8k = act_kernel(Type::Q8_K, Arith::Avx2)->fn;
+        long bad_rows = 0, total_rows = 0;
+        for (int n : {512, 2048}) {
+            const int nb = n / 256;
+            const size_t rb = (size_t)nb * 210;
+            for (int nrows : {5, 8}) {
+                const size_t up_off = (size_t)nrows * rb;
+                std::vector<uint8_t> blob(2 * up_off);
+                for (auto& b : blob) b = (uint8_t)rng();
+                for (int r = 0; r < 2 * nrows; ++r) {
+                    for (int b = 0; b < nb; ++b) put_half(&blob[(size_t)r * rb + (size_t)b * 210 + 208], rand_half(rng, -10, 4));
+                }
+                for (int nt = 1; nt <= 8; ++nt) {
+                    std::vector<std::vector<uint8_t>> acts(nt, std::vector<uint8_t>((size_t)nb * 292));
+                    std::vector<const void*> ap(nt);
+                    std::normal_distribution<float> nd(0.f, 1.f);
+                    for (int t = 0; t < nt; ++t) {
+                        std::vector<float> x(n);
+                        for (auto& v : x) v = nd(rng);
+                        q8k(x.data(), acts[t].data(), n);
+                        ap[t] = acts[t].data();
+                    }
+                    std::vector<std::vector<float>> out_d(nt, std::vector<float>(nrows, 0.f));
+                    std::vector<std::vector<float>> out_gu(nt, std::vector<float>(nrows, 0.f));
+                    std::vector<float*> dp(nt), gp(nt);
+                    for (int t = 0; t < nt; ++t) { dp[t] = out_d[t].data(); gp[t] = out_gu[t].data(); }
+                    kq::q6_k_rows_avx2(blob.data(), rb, n, ap.data(), nt, dp.data(), 0, nrows);
+                    kq::q6_k_gu_rows_avx2(blob.data(), rb, up_off, n, ap.data(), nt, gp.data(), 0, nrows);
+                    for (int r = 0; r < nrows; ++r) {
+                        for (int t = 0; t < nt; ++t) {
+                            float g_ref = 0.f, u_ref = 0.f;
+                            single->fn(n, &g_ref, blob.data() + (size_t)r * rb, ap[t]);
+                            single->fn(n, &u_ref, blob.data() + up_off + (size_t)r * rb, ap[t]);
+                            const float gu_ref = (g_ref / (1.f + std::exp(-g_ref))) * u_ref;
+                            total_rows += 2;
+                            if (std::memcmp(&g_ref, &out_d[t][r], 4) && !(g_ref != g_ref && out_d[t][r] != out_d[t][r])) ++bad_rows;
+                            if (std::memcmp(&gu_ref, &out_gu[t][r], 4) && !(gu_ref != gu_ref && out_gu[t][r] != out_gu[t][r])) ++bad_rows;
+                        }
+                    }
+                }
+            }
+        }
+        printf("%s q6_K rows/gu %ld results: %ld mismatches\n", bad_rows ? "FAIL" : "ok  ", total_rows, bad_rows);
+        if (bad_rows) ++fail;
     }
     printf("%s\n", fail ? "FAILED" : "PASSED");
     return fail ? 1 : 0;

@@ -1,0 +1,97 @@
+{
+  "title": "Qwen4-35B-A3B on one Tesla P100-PCIE-16GB (sm_60) at 1M context",
+  "date": "2026-12-21",
+  "base": "Niko1221/Strata v0.2.25 (commit 781d7d5) + P100-Strata-Special-Kernels + local terra patches",
+  "hardware": {
+    "gpu": "Tesla P100-PCIE-16GB (GP100, sm_60, 56 SMs, 16 GB HBM2)",
+    "cpu": "Intel Xeon E5-2673 v4 20C/40T",
+    "ram_gib": 62,
+    "driver": "580.196.07",
+    "cuda_image": "nvidia/cuda:12.4.1",
+    "os": "Ubuntu 26.04.1, kernel 7.0.0-48"
+  },
+  "model": {
+    "name": "Qwen4-35B-A3B UD-Q4_K_XL trunk40",
+    "weights_bytes": 24125000000,
+    "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file (21.76 GB, --ple-io ram)",
+    "drafter": "DFlash2 q4_0-selq4 (RadixArk)",
+    "max_context": 1048576,
+    "kv": "int8",
+    "kv_resident": 20480
+  },
+  "prefill": [
+    {
+      "prompt_tokens": 16318,
+      "seconds": 11.399,
+      "tok_s": 1431.5
+    },
+    {
+      "prompt_tokens": 27070,
+      "seconds": 17.784,
+      "tok_s": 1522.1
+    },
+    {
+      "prompt_tokens": 29988,
+      "seconds": 17.79,
+      "tok_s": 1681.6,
+      "note": "range 1669-1682 tok/s over runs"
+    },
+    {
+      "prompt_tokens": 59568,
+      "seconds": 35.81,
+      "tok_s": 1663.5
+    },
+    {
+      "prompt_tokens": 98764,
+      "seconds": 66.034,
+      "tok_s": 1495.7
+    },
+    {
+      "prompt_tokens": 437393,
+      "seconds": 349.782,
+      "tok_s": 1200.6
+    },
+    {
+      "prompt_tokens": 661072,
+      "seconds": 633.898,
+      "tok_s": 1042.9,
+      "reused": 0
+    },
+    {
+      "prompt_tokens": 1019270,
+      "reused": 1000797,
+      "read": 18473,
+      "prompt_ms": 18643.7,
+      "tok_s_read": 990.8,
+      "decode_tok_s": 150.7,
+      "output_tokens": 19076,
+      "note": "full 1M-context request served"
+    }
+  ],
+  "agent_first_message": {
+    "session": "ses_d682d5e2fffeSa8jHwl1lhbCyv",
+    "prompt_tokens": 30215,
+    "reused": 19227,
+    "read": 10988,
+    "prompt_ms": 7700,
+    "tok_s_read": 1426.9,
+    "effective_tok_s_whole_prompt": 3924,
+    "output_tokens": 149,
+    "decode_tok_s": 82.4
+  },
+  "decode": {
+    "prose_tok_s": 100.6,
+    "code_tok_s": 137.8,
+    "range_tok_s": "90-138 typical; 220-300 spikes on high draft acceptance",
+    "spec": 8,
+    "draft_conf": 0.45
+  },
+  "files": [
+    "deploy/p100-qwen4-1m/qwen4-35b-q4kxl.docker.json",
+    "deploy/p100-qwen4-1m/docker-compose.yml",
+    "deploy/p100-qwen4-1m/Dockerfile",
+    "deploy/p100-qwen4-1m/Dockerfile.builder",
+    "deploy/p100-qwen4-1m/expert-profile-qwen4-40x256.trace.bin",
+    "P100-QWEN4-1M.md"
+  ]
+}

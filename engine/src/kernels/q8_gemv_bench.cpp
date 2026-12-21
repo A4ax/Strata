@@ -67,9 +67,11 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 32; ++k) host[b + 2 + k] = (uint8_t) (rng() & 0xff);
         }
         std::vector<void*> w(copies);
+        const bool sm60_pack = K::native_q8_0_inplace_enabled();
         for (auto& p : w) {
             ck(cudaMalloc(&p, bytes), "malloc w");
             ck(cudaMemcpy(p, host.data(), bytes, cudaMemcpyHostToDevice), "copy w");
+            if (sm60_pack) K::native_q8_0_sm60_pack_quiet(p, s.n_in, s.n_out, s.what);
         }
         const int maxc = *std::max_element(cols.begin(), cols.end());
         std::vector<float> xh((size_t) s.n_in * maxc);
@@ -99,7 +101,10 @@ int main(int argc, char** argv) {
             std::printf("  %d col%s: %8.1f us  %7.1f GB/s%s\n", c, c == 1 ? " " : "s", us, gbs,
                         bw > 0 ? (" = " + std::to_string((int) (100 * gbs / bw + 0.5)) + "% of bw").c_str() : "");
         }
-        for (auto p : w) cudaFree(p);
+        for (auto p : w) {
+            if (sm60_pack) K::native_q8_0_sm60_release(p);
+            cudaFree(p);
+        }
         cudaFree(x);
         cudaFree(xq);
         cudaFree(y);

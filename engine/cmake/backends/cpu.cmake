@@ -236,13 +236,18 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(bdone_drafts_test src/program/bdone_drafts_test.cpp)
   target_include_directories(bdone_drafts_test PRIVATE include)
   add_test(NAME bdone_drafts_test COMMAND bdone_drafts_test)
+  # which layer's tensor a DFlash2 tap row is taken from: --draft-tap output (the pinned packs) or block-input (the Qwen4 checkpoint), and a
+  # layer split's per-stage share and slot0 (header-only, CPU)
+  add_executable(tap_plan_test tests/core/tap_plan_test.cpp)
+  target_include_directories(tap_plan_test PRIVATE include)
+  add_test(NAME tap_plan_test COMMAND tap_plan_test)
 endif()
 
 if(STRATA_CPU_X86)
-  add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
+  add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/cpu_warm.cpp
               src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/hadamard.cpp)
 else()
-  add_library(strata_kernels_cpu STATIC src/kernels/cpu/portable.cpp src/kernels/cpu/pool.cpp
+  add_library(strata_kernels_cpu STATIC src/kernels/cpu/portable.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/cpu_warm.cpp
               src/kernels/cpu/expert_layout.cpp src/kernels/cpu/hadamard.cpp)
 endif()
 target_include_directories(strata_kernels_cpu PUBLIC include)

@@ -931,9 +931,9 @@ STRATA_TQP_FMT(149)
 // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
 // Q4_K / IQ3_XXS / IQ3_S / Q3_K / Q2_K as well: Unsloth UD-* and heretic down experts
 #ifdef STRATA_Q6K_EXPERTS
-#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
+#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
 #else
-#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
+#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
 #endif
 #define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
@@ -3479,31 +3479,120 @@ __device__ void dq_q5_1(const void* vx, int64_t ibs, dst_t* yy, int tid) {
 }
 template<typename dst_t>
 __device__ void dq_q6_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    // llama.cpp's dequantize_q6_K (dequantize.cuh, written for 64 threads) folded onto the kernel's 32: each of the
-    // 64 thread roles runs at tid and tid + 32.
-    const block_q6_K* x = (const block_q6_K*) vx;
-    for (int tt = tid; tt < 64; tt += 32) {
-        const int64_t ip = tt / 32;                 // 0 or 1
-        const int64_t il = tt - 32 * ip;            // 0...31
-        const int64_t is = 8 * ip + il / 16;
-        dst_t* y = yy + 128 * ip + il;
-        const float d = __half2float(x[ibs].d);
-        const uint8_t* ql = x[ibs].ql + 64 * ip + il;
-        const uint8_t qh = x[ibs].qh[32 * ip + il];
-        const int8_t* sc = x[ibs].scales + is;
-        y[0]  = cvt<dst_t>(d * sc[0] * ((int8_t) ((ql[0]  & 0xF) | (((qh >> 0) & 3) << 4)) - 32));
-        y[32] = cvt<dst_t>(d * sc[2] * ((int8_t) ((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32));
-        y[64] = cvt<dst_t>(d * sc[4] * ((int8_t) ((ql[0]  >> 4) | (((qh >> 4) & 3) << 4)) - 32));
-        y[96] = cvt<dst_t>(d * sc[6] * ((int8_t) ((ql[32] >> 4) | (((qh >> 6) & 3) << 4)) - 32));
+    // 1 warp (32 lanes) = 1 block_q6_K (256 values) = 8 contiguous values per lane.
+    // Maps lane -> exact 16-element sub-block (sb = tid >> 1, half_sb = tid & 1):
+    // 2B-aligned __ldg loads + coalesced __half2/uint4 writes (0 ulp vs ggml to_float).
+    const block_q6_K* blk = (const block_q6_K*) vx + ibs;
+    const int sb = tid >> 1;                // 0..15
+    const int half_sb = tid & 1;            // 0 or 1
+    const int h = sb >> 3;                  // 0 or 1
+    const int q = (sb >> 1) & 3;            // 0..3
+    const int lo_hi = sb & 1;               // 0 or 1
+    const int off = 16 * lo_hi + 8 * half_sb;
+    const int l_sh = (q & 2) << 1;          // 0 or 4
+    const int h_sh = q << 1;                // 0, 2, 4, 6
+    const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(&blk->d))));
+    const float ds = d * float(__ldg(blk->scales + sb));
+    const uint16_t* ql16 = reinterpret_cast<const uint16_t*>(blk->ql + 64 * h + 32 * (q & 1) + off);
+    const uint16_t* qh16 = reinterpret_cast<const uint16_t*>(blk->qh + 32 * h + off);
+    dst_t* y = yy + tid * 8;
+    if constexpr (std::is_same_v<dst_t, __half>) {
+        __half2 out2[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t qlv = __ldg(ql16 + j);
+            const uint32_t qhv = __ldg(qh16 + j);
+            const int q0 = int(((qlv >> l_sh) & 0xFu) | (((qhv >> h_sh) & 3u) << 4)) - 32;
+            const int q1 = int(((qlv >> (l_sh + 8)) & 0xFu) | (((qhv >> (h_sh + 8)) & 3u) << 4)) - 32;
+            out2[j] = __floats2half2_rn(ds * float(q0), ds * float(q1));
+        }
+        *reinterpret_cast<uint4*>(y) = *reinterpret_cast<const uint4*>(out2);
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t qlv = __ldg(ql16 + j);
+            const uint32_t qhv = __ldg(qh16 + j);
+            const int q0 = int(((qlv >> l_sh) & 0xFu) | (((qhv >> h_sh) & 3u) << 4)) - 32;
+            const int q1 = int(((qlv >> (l_sh + 8)) & 0xFu) | (((qhv >> (h_sh + 8)) & 3u) << 4)) - 32;
+            y[2 * j + 0] = cvt<dst_t>(ds * float(q0));
+            y[2 * j + 1] = cvt<dst_t>(ds * float(q1));
+        }
     }
 }
+__global__ void dequant_q6k_flat_f16_kernel(const void* __restrict__ vx, int64_t n_sb, __half* __restrict__ y) {
+    const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+    const int64_t i = int64_t(blockIdx.x) * 8 + warp;
+    if (i >= n_sb) return;
+    dq_q6_k<__half>(vx, i, y + i * QK_K, lane);
+}
+
+__global__ void dequant_q6k_gu_f16_kernel(const void* __restrict__ gate, const void* __restrict__ up,
+                                          int64_t per_row, int64_t n_sb, __half* __restrict__ y) {
+    const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+    const int64_t i = int64_t(blockIdx.x) * 8 + warp;
+    if (i >= n_sb) return;
+    const int parity = int(blockIdx.y);
+    const int64_t r = i / per_row, c = i % per_row;
+    __half* dst = y + ((2 * r + parity) * per_row + c) * QK_K;
+    dq_q6_k<__half>(parity ? up : gate, i, dst, lane);
+}
+
+// Coalesced FP16 Q4_K dequant: one warp = one 256-value superblock, each lane writes 8 contiguous values with one
+// 16-byte store (the same mapping as dq_q4_k: lane = 4 subblock + 4-value group).
+__device__ __forceinline__ void dq_q4_k_lane8(const void* vx, int64_t ibs, __half* y, int lane) {
+    const block_q4_K* x = (const block_q4_K*) vx + ibs;
+    const int sb = lane >> 2, g = lane & 3;
+    const int il = sb >> 1, hi = sb & 1;
+    uint8_t sc, m;
+    get_scale_min_k4(sb, x->scales, sc, m);
+    const __half2 dm = x->dm;
+    const float d = __low2float(dm) * (float) sc;
+    const float mn = __high2float(dm) * (float) m;
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(x->qs + 32 * il + g * 8));
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&raw);
+    __half2 out[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c0 = hi ? (b[2 * j + 0] >> 4) : (b[2 * j + 0] & 0xF);
+        const int c1 = hi ? (b[2 * j + 1] >> 4) : (b[2 * j + 1] & 0xF);
+        out[j] = __floats2half2_rn(d * (float) c0 - mn, d * (float) c1 - mn);
+    }
+    *reinterpret_cast<uint4*>(y + sb * 32 + g * 8) = *reinterpret_cast<const uint4*>(out);
+}
+__global__ void dequant_q4k_flat_f16_kernel(const void* __restrict__ vx, int64_t n_sb, __half* __restrict__ y) {
+    const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+    const int64_t i = int64_t(blockIdx.x) * 8 + warp;
+    if (i >= n_sb) return;
+    dq_q4_k_lane8(vx, i, y + i * QK_K, lane);
+}
+__global__ void dequant_q4k_gu_f16_kernel(const void* __restrict__ gate, const void* __restrict__ up,
+                                          int64_t per_row, int64_t n_sb, __half* __restrict__ y) {
+    const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+    const int64_t i = int64_t(blockIdx.x) * 8 + warp;
+    if (i >= n_sb) return;
+    const int parity = int(blockIdx.y);
+    const int64_t r = i / per_row, c = i % per_row;
+    __half* dst = y + ((2 * r + parity) * per_row + c) * QK_K;
+    dq_q4_k_lane8(parity ? up : gate, i, dst, lane);
+}
+
 template<typename dst_t>
 __device__ void dq_q8_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_q8_0* x = (const block_q8_0*) vx + ibs * (QK_K / QK8_0);
-    const int ib = tid % 8, il = tid / 8;
-    const float d = __half2float(x[ib].d);
+    const int ib = tid >> 2, il = tid & 3;
+    const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(&x[ib].d))));
+    const int8_t* qs = x[ib].qs + 8 * il;
     dst_t* y = yy + 32 * ib + 8 * il;
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>((float) x[ib].qs[8 * il + j] * d);
+    if constexpr (std::is_same_v<dst_t, __half>) {
+        __half2* y2 = reinterpret_cast<__half2*>(y);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            y2[j] = __floats2half2_rn(float(__ldg(qs + 2 * j)) * d, float(__ldg(qs + 2 * j + 1)) * d);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(float(__ldg(qs + j)) * d);
+    }
 }
 
 // BF16 (the token embedding as the checkpoint ships it, tools/embd_bf16_pack.py): 8 values per thread.
@@ -3525,6 +3614,53 @@ __device__ void dq_nvfp4(const void* vx, int64_t ibs, dst_t* yy, int tid) {
         const int code = k < 8 ? (byte & 0x0F) : (byte >> 4);
         yy[b * 64 + i] = cvt<dst_t>((float) kvalues_fp4[code] * ue4m3_to_f32_half(x[b].d[s]));
     }
+}
+
+__device__ __forceinline__ uint4 dq_nvfp4_8_h2(const block_nvfp4* x, int b, int part, float sc) {
+    const int s = part >> 1;
+    const float d = ue4m3_to_f32_half(__ldg(x[b].d + s)) * sc;
+    const uint32_t* qp = reinterpret_cast<const uint32_t*>(x[b].qs + s * 8);
+    const uint32_t q0 = __ldg(qp);
+    const uint32_t q1 = __ldg(qp + 1);
+    const uint32_t sh = (part & 1) * 4u;
+    const __half2 h0 = __floats2half2_rn((float) kvalues_fp4[(q0 >> sh) & 0xFu] * d,
+                                         (float) kvalues_fp4[(q0 >> (8u + sh)) & 0xFu] * d);
+    const __half2 h1 = __floats2half2_rn((float) kvalues_fp4[(q0 >> (16u + sh)) & 0xFu] * d,
+                                         (float) kvalues_fp4[(q0 >> (24u + sh)) & 0xFu] * d);
+    const __half2 h2 = __floats2half2_rn((float) kvalues_fp4[(q1 >> sh) & 0xFu] * d,
+                                         (float) kvalues_fp4[(q1 >> (8u + sh)) & 0xFu] * d);
+    const __half2 h3 = __floats2half2_rn((float) kvalues_fp4[(q1 >> (16u + sh)) & 0xFu] * d,
+                                         (float) kvalues_fp4[(q1 >> (24u + sh)) & 0xFu] * d);
+    return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                      *reinterpret_cast<const uint32_t*>(&h1),
+                      *reinterpret_cast<const uint32_t*>(&h2),
+                      *reinterpret_cast<const uint32_t*>(&h3));
+}
+
+__global__ void dequant_nvfp4_flat_f16_kernel(const void* __restrict__ vx, int64_t n_sb,
+                                              __half* __restrict__ y, const float* __restrict__ scale) {
+    const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+    const int64_t i = int64_t(blockIdx.x) * 8 + warp;
+    if (i >= n_sb) return;
+    const float sc = scale != nullptr ? ld_f32_u(reinterpret_cast<const uint8_t*>(scale)) : 1.0f;
+    const block_nvfp4* x = reinterpret_cast<const block_nvfp4*>(vx) + i * 4;
+    const int b = lane >> 3, part = lane & 7;
+    *reinterpret_cast<uint4*>(y + i * QK_K + b * 64 + part * 8) = dq_nvfp4_8_h2(x, b, part, sc);
+}
+
+__global__ void dequant_nvfp4_gu_f16_kernel(const void* __restrict__ gate, const void* __restrict__ up,
+                                            int64_t per_row, int64_t n_sb, __half* __restrict__ y,
+                                            const float* __restrict__ tail) {
+    const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+    const int64_t i = int64_t(blockIdx.x) * 8 + warp;
+    if (i >= n_sb) return;
+    const int parity = int(blockIdx.y);
+    const float sc = tail != nullptr ? ld_f32_u(reinterpret_cast<const uint8_t*>(tail) + (parity ? 4u : 0u)) : 1.0f;
+    const int64_t r = i / per_row, c = i % per_row;
+    __half* dst = y + ((2 * r + parity) * per_row + c) * QK_K;
+    const block_nvfp4* x = reinterpret_cast<const block_nvfp4*>(parity ? up : gate) + i * 4;
+    const int b = lane >> 3, part = lane & 7;
+    *reinterpret_cast<uint4*>(dst + b * 64 + part * 8) = dq_nvfp4_8_h2(x, b, part, sc);
 }
 
 // APR trellis types: one 256-value call = two 128-blocks; thread tid decodes block tid/16, lane (tid/2)%8, steps
@@ -5707,7 +5843,21 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
-    dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
+    if (t == 40) {
+        const int64_t n_sb = n / 256;
+        dequant_nvfp4_flat_f16_kernel<<<(unsigned) ((n_sb + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+            src, n_sb, (__half*) dst, scale);
+    } else if (t == 14 && scale == nullptr) {
+        const int64_t n_sb = n / 256;
+        dequant_q6k_flat_f16_kernel<<<(unsigned) ((n_sb + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+            src, n_sb, (__half*) dst);
+    } else if (t == 12 && scale == nullptr) {
+        const int64_t n_sb = n / 256;
+        dequant_q4k_flat_f16_kernel<<<(unsigned) ((n_sb + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+            src, n_sb, (__half*) dst);
+    } else {
+        dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
+    }
     check("iq_dequant_f16");
 }
 
@@ -5741,8 +5891,22 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
     if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
-    dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
-                                                                                           (__half*) dst, tail);
+    if (t == 40) {
+        const int64_t n_sb = n_ff * per_row;
+        dequant_nvfp4_gu_f16_kernel<<<dim3((unsigned) ((n_sb + 7) / 8), 2), 256, 0, (cudaStream_t) stream>>>(
+            gate, up, per_row, n_sb, (__half*) dst, tail);
+    } else if (t == 14 && tail == nullptr) {
+        const int64_t n_sb = n_ff * per_row;
+        dequant_q6k_gu_f16_kernel<<<dim3((unsigned) ((n_sb + 7) / 8), 2), 256, 0, (cudaStream_t) stream>>>(
+            gate, up, per_row, n_sb, (__half*) dst);
+    } else if (t == 12 && tail == nullptr) {
+        const int64_t n_sb = n_ff * per_row;
+        dequant_q4k_gu_f16_kernel<<<dim3((unsigned) ((n_sb + 7) / 8), 2), 256, 0, (cudaStream_t) stream>>>(
+            gate, up, per_row, n_sb, (__half*) dst);
+    } else {
+        dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
+                                                                                               (__half*) dst, tail);
+    }
     check("iq_dequant_gu_f16");
 }
 
@@ -6361,16 +6525,28 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                               float* __restrict__ out) {
     using F = Fmt<TD>;
-    constexpr bool kStageSplit = (TD == 18 || TD == 21);
-    constexpr int kGridN = (TD == 21) ? 1024 : (TD == 18) ? 512 : 1;
-    __shared__ uint32_t sgrid[kGridN];
+    constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
+    constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : 1;
+    STRATA_SHARED_ALIGN16_U32(sgrid, kGridN);
     extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e0 >= e1) return;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    if constexpr (TD == 18) {
+    if constexpr (TD == 16) {
+        uint2* dst = (uint2*) sgrid;
+        const uint2* src = (const uint2*) iq2xxs_grid;
+        for (int i = tid; i < 256; i += 256) dst[i] = src[i];
+    } else if constexpr (TD == 17) {
+        uint2* dst = (uint2*) sgrid;
+        const uint2* src = (const uint2*) iq2xs_grid;
+        for (int i = tid; i < 512; i += 256) dst[i] = src[i];
+    } else if constexpr (TD == 22) {
+        uint2* dst = (uint2*) sgrid;
+        const uint2* src = (const uint2*) iq2s_grid;
+        for (int i = tid; i < 1024; i += 256) dst[i] = src[i];
+    } else if constexpr (TD == 18) {
         sgrid[tid] = iq3xxs_grid[tid];
         stage_iq3xxs_masks(sgrid, tid, 256);
     } else if constexpr (TD == 21) {
@@ -7082,6 +7258,10 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
     return gu || down;
 }
 
+#if !defined(__HIPCC__)
+#include "kq_expert_sm60.cuh"
+#endif
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -7202,8 +7382,21 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
 #endif
 #endif
+    bool kq_gu_done = false;
+#if !defined(__HIPCC__)
+    if (!nib_layout(L) && kqexp60::use_gu(L) && g_exp_phase != 2) {
+        if (g_exp_phase == 3) {
+            kqexp60::launch_gu<false>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq, gate, up);
+            check("native_expert_grouped/gu kq sm60 raw");
+            return;
+        }
+        kqexp60::launch_gu<true>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq);
+        check("native_expert_grouped/gu kq sm60");
+        kq_gu_done = true;
+    }
+#endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+    const bool fused_gu = !kq_gu_done && !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
@@ -7239,11 +7432,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
     // 147-verify STRATA_GU_SWIGLU=1: gate/up + SwiGLU + q8_1 in one launch where the CUDA layout's 16-lane kernel would run
-    bool gs_done = false;
+    bool gs_done = kq_gu_done;
 #if STRATA_EXP_LAYOUTS
-    const bool gs_layout = !fused_gu && (em0 == 0 || (em0 >= 5 && kExpFallback == 0));
+    const bool gs_layout = !kq_gu_done && !fused_gu && (em0 == 0 || (em0 >= 5 && kExpFallback == 0));
 #else
-    const bool gs_layout = true;
+    const bool gs_layout = !kq_gu_done;
 #endif
     if (gs_layout && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
@@ -7337,6 +7530,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+#if !defined(__HIPCC__)
+    if (kqexp60::use_down(L)) {
+        kqexp60::launch_down(L, gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
+        check("native_expert_grouped/down kq sm60");
+        return;
+    }
+#endif
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
     const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
@@ -7362,7 +7562,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
                               L.d_type == 14 ||
 #endif
-                              L.d_type == 18 || L.d_type == 21 || L.d_type == 23 ||
+                              L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 || L.d_type == 22 || L.d_type == 23 ||
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
@@ -7374,9 +7574,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
             case 14: native_down_lds_kernel<14><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
 #endif
+            case 16: native_down_lds_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            case 17: native_down_lds_kernel<17><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             case 18: native_down_lds_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             case 20: native_down_lds_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             case 21: native_down_lds_kernel<21><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            case 22: native_down_lds_kernel<22><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             case 23: native_down_lds_kernel<23><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             case 40: native_down_lds_kernel<40><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             default: native_down_lds_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;

@@ -146,6 +146,12 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream);
+/// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
+void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
+                            const float* R_src, int64_t R_stride, const int32_t* row_dev,
+                            float* R_dst, int32_t* out_ids, float* out_probs,
+                            int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
+                            void* scratch, void* stream);
 /// Opt-in `STRATA_ROUTE_TAIL_RENORM=1` (CUDA / HIP): zeroes routing weights of missed experts (`res_layer[e] < 0`)
 /// routed exclusively at rank >= `tail_rank` across the `n_tok` rows of the window, and rescales each row's remaining
 /// weights so their sum equals the row's original router weight sum.
@@ -201,7 +207,7 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
 /// row = *row_dev (device memory).  `out` may be mapped host memory.
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs = nullptr,
-                float* out_p = nullptr);
+                float* out_p = nullptr, int32_t* ring_dst = nullptr);
 /// --pipeline-windows, the drafter's chain teacher forced: `*tok = force[j]` when force[j] >= 0 (`force` is mapped
 /// host memory, read when the kernel runs), else `*tok` is left as it is.
 void force_token(int32_t* tok, const int32_t* force, int j, void* stream);
@@ -233,7 +239,7 @@ void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream);
 /// order: bitwise row_top_prob.  `scratch`: row_top_prob_scratch_bytes(n_rows), zero before the first launch.
 uint64_t row_top_prob_scratch_bytes(int n_rows);
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,
-                        void* stream);
+                        void* stream, const float* temp_dev = nullptr);
 /// #879 guard: flags[t * kNonfiniteBlocks + b] = 1 when slice b of row t (n floats a row) holds a NaN or an infinity,
 /// else 0, for n_rows rows.  Every word is written on every launch (nothing to clear between windows), so `flags` can
 /// be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.

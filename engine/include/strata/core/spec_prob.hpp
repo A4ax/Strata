@@ -72,6 +72,19 @@ inline float spec_min_temp() {
     return s;
 }
 
+/// STRATA_SPEC_PROB_MIN_P=x: optional --spec-min-p override for requests running probabilistic drafting (default < 0:
+/// keep the request/server --spec-min-p).  Post-top_k/top_p/temp q probabilities sit on a higher scale than the
+/// argmax path's raw full-vocab softmax, so probabilistic mode often prefers a slightly tighter threshold (e.g. 0.80).
+inline float spec_prob_min_p() {
+    static const float s = [] {
+        const char* e = std::getenv("STRATA_SPEC_PROB_MIN_P");
+        if (e == nullptr || *e == '\0') return -1.0f;
+        const float v = (float) std::atof(e);
+        return (v >= 0.0f && v <= 1.0f) ? v : -1.0f;
+    }();
+    return s;
+}
+
 /// One q row = 128 int32 slots: 64 token ids (-1 ends the list), then the 64 probabilities as float bits.
 inline constexpr int kSpecQEntries = 64;
 inline constexpr int kSpecQStride = 2 * kSpecQEntries;

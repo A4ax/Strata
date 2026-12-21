@@ -23,6 +23,7 @@
 #include "strata/prefill/fewrows.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
+#include "strata/core/tap_plan.hpp"
 #include "strata/kernels/dflash2.hpp"
 #endif
 #include "strata/prefill/warm_policy.hpp"
@@ -79,6 +80,7 @@
 #include "strata/prefill/i8_group.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/prefill/moe_fp8_mxf_tc.hpp"
+#include "strata/prefill/p100_moe_hfma2.hpp"
 #include "strata/prefill/routed_stream.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -982,6 +984,31 @@ inline bool pf_dm16() {
     static const bool on = [] { const char* e = std::getenv("STRATA_PF_DM16"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
+// STRATA_PF_SG_DOT (CUDA opt-in =1, default 0): vectorized BF16 dot-product kernel for shared-expert scalar gate m.sg.
+inline bool pf_sg_dot() {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PF_SG_DOT");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+// STRATA_PF_FUSE_INJECT (CUDA opt-in =1, default 0): fuse next half's HC inject dot product (xn16 @ wi^T) into gr_write_norm_rs_tok_kernel.
+inline int pf_fuse_inject_mode() {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_PF_FUSE_INJECT");
+        if (e == nullptr || e[0] == '\0' || e[0] == '0') return 0;
+        return e[0] == '2' ? 2 : 1;
+    }();
+    return mode;
+#else
+    return 0;
+#endif
+}
 inline bool hc_upmix() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
     return v;
@@ -1553,7 +1580,7 @@ struct Prefill::Impl {
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
-    float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
+    float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr, *inj_next = nullptr;
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
@@ -1578,7 +1605,7 @@ struct Prefill::Impl {
     size_t tp_ref_sc_n = 0, tp_ref_ids_n = 0;
     int64_t sel_batch = 256, max_blocks = 0;
     float* attn_scratch = nullptr;
-    int64_t attn_batch = 32, cap = 0;
+    int64_t attn_batch = 112, cap = 0;
     // MoE
     float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
           *shared = nullptr, *sg = nullptr;
@@ -1662,6 +1689,13 @@ struct Prefill::Impl {
     // OWN-I8 (STRATA_EXPERT_I8=1, native_expert_i8): kI8RecBytes of device memory - the group tables of one launch (blob pointers, row bounds, the
     // group count); the layer's tokens as q8_1 rows live in fr_xq (the same rows the few-row path quantizes), its scratch is the group's GU rows
     uint8_t* i8_rec = nullptr;
+    // P100 grouped expert GEMMs (STRATA_P100_GROUP4): four experts' FP16 weights, gathered activations and outputs
+    uint16_t* p100g_x = nullptr;
+    uint16_t* p100g_wgu = nullptr;
+    uint16_t* p100g_wd = nullptr;
+    uint16_t* p100g_gu = nullptr;
+    uint16_t* p100g_h = nullptr;
+    uint16_t* p100g_d = nullptr;
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     // THE PROMPT ROOM's resolved counts for this layout (carve): the rule's ring, the room's first slot (past the
@@ -1792,13 +1826,18 @@ Prefill::~Prefill() {
     release();
 }
 
-bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err) {
+bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input) {
 #if defined(STRATA_HAVE_DFLASH2)
     tap_layers_ = layers;
     tap_cap_ = cap_rows;
+    tap_block_ = block_input;
     if (tap_dev_ != nullptr) return true;
     size_t mine = 0;   // a layer split's stage keeps the taps of the layers it runs (the others arrive from the other stages)
-    for (int l : layers) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_)) ++mine;
+    const auto style = block_input ? core::tap_plan::Style::BlockInput : core::tap_plan::Style::Output;
+    for (int l : layers) {
+        const int tl = core::tap_plan::layer_of(l, style);
+        if (tl >= stage_lb_ && (stage_le_ < 0 || tl < stage_le_)) ++mine;
+    }
     if (mine == 0) return true;
     if (cudaMalloc((void**) &tap_dev_, (size_t) cap_rows * mine * (size_t) n_embd * 4) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -1808,7 +1847,7 @@ bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int
     }
     return true;
 #else
-    (void) layers; (void) cap_rows; (void) n_embd;
+    (void) layers; (void) cap_rows; (void) n_embd; (void) block_input;
     err = "no DFlash2 in this build";
     return false;
 #endif
@@ -1855,6 +1894,12 @@ void Prefill::release() {
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
+    if (impl_->p100g_x) { cudaFree(impl_->p100g_x); impl_->p100g_x = nullptr; }
+    if (impl_->p100g_wgu) { cudaFree(impl_->p100g_wgu); impl_->p100g_wgu = nullptr; }
+    if (impl_->p100g_wd) { cudaFree(impl_->p100g_wd); impl_->p100g_wd = nullptr; }
+    if (impl_->p100g_gu) { cudaFree(impl_->p100g_gu); impl_->p100g_gu = nullptr; }
+    if (impl_->p100g_h) { cudaFree(impl_->p100g_h); impl_->p100g_h = nullptr; }
+    if (impl_->p100g_d) { cudaFree(impl_->p100g_d); impl_->p100g_d = nullptr; }
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
@@ -2772,6 +2817,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.gated = o.take<float>(T * D, ok);
     }
     m.inj = o.take<float>(T * HC, ok);
+    m.inj_next = o.take<float>(T * HC, ok);
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok);
     // Embedding rows are dead after gr_broadcast on m.cs; subsequent half outputs use the same stream.
@@ -2832,12 +2878,21 @@ bool Prefill::carve(size_t T, void* alloc) {
             // APR: the rotated expert input (only for Hadamard-folded packs)
             m.Xr = strata::kernels::cpu::hadamard_spec().any() ? c.take<float>(T * N, ok) : nullptr;
         }
-        if (hcr) {   // STRATA_PF_HC_REGION: the hyper-connection read's set, from the region's start like the others
+        if (hcr) {   // STRATA_PF_HC_REGION: place lo/lo16/gated at region start and xn16 at region end so fused combine+write is disjoint
             Alloc h;
             h.base = base; h.cap = region; h.owned = &m.owned;
-            m.xn16 = h.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = h.take<float>(T * LR, ok);
-            m.lo16 = h.take<uint16_t>(T * LR, ok); m.gated = h.take<float>(T * D, ok);
+            m.lo = h.take<float>(T * LR, ok);
+            m.lo16 = h.take<uint16_t>(T * LR, ok);
+            m.gated = h.take<float>(T * D, ok);
             if (bf16x2_hc(m.f16_io)) { m.xn16_lo = h.take<uint16_t>(T * D, ok); m.lo16_lo = h.take<uint16_t>(T * LR, ok); }
+            const size_t xn16_elems = T * (D + (hc_pad() ? XN_PAD : 0));
+            const size_t xn16_bytes = (xn16_elems * sizeof(uint16_t) + 255) & ~(size_t) 255;
+            const size_t end_al = (size_t) region & ~(size_t) 255;
+            if (end_al >= h.used + xn16_bytes) {
+                m.xn16 = reinterpret_cast<uint16_t*>(base + end_al - xn16_bytes);
+            } else {
+                m.xn16 = h.take<uint16_t>(xn16_elems, ok);
+            }
         }
         if (base == nullptr) ok = false;
     }
@@ -3741,7 +3796,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     }
     const bool hcr = pf_hc_region();
     if (!hcr) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
-    f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
+    f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
     if (!hcr && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
@@ -3750,7 +3805,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 112, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
@@ -4362,8 +4417,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::vector<int> tap_slot;
     // the taps of the layers THIS stage runs (the whole model without a split), at [row][its taps][n_embd]; on a split the callback of each stage
     // gets its own share and the engine lands them on the drafter's card
-    tap_local_.clear();
-    for (int l : tap_layers_) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_) && l < g.n_layers - 1) tap_local_.push_back(l);
+    const auto tap_style = tap_block_ ? core::tap_plan::Style::BlockInput : core::tap_plan::Style::Output;
+    tap_local_ = core::tap_plan::stage_layers(tap_layers_, tap_style, (int) stage_lb_, (int) (stage_le_ < 0 ? g.n_layers : stage_le_), (int) g.n_layers);
     if (!tap_local_.empty()) {
         if (tap_dev_ == nullptr &&
             cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_local_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
@@ -4953,6 +5008,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         host_setup_ms += ms_since(tsetup);
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
+        bool inj_ready = false;   // K9-C2: the previous half's write already computed this half's inj into inj_cur
+        float* inj_cur = m.inj;
+        float* inj_alt = m.inj_next;
         // #579 #613 (opt-in diagnosis, STRATA_PF_STEP_SYNC=1): the compute and copy streams are waited for after each
         // step named below, a step that took over 250 ms is logged, and a stall's report names the step it is in.
         // Slower (a sync per step); the bytes are the same.
@@ -5070,13 +5128,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (kva_subst) {
                 if (!kva_oracle.read(l, m.R, T, p0, D, cs)) { err = kva_oracle.err; return false; }
                 normed = false;   // the previous half's norm of R is stale once the input is replaced
+                inj_ready = false;
             }
+            bool moe_half_dm = false;
             for (int half = 0; half < 2; ++half) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                bool moe_combine_deferred = false;
+#endif
                 if (kva_moe_only && half == 1) {
                     // KVA moe-skip: the attention half wrote its output into R; this layer's MoE half has no consumer
                     // left for an approximated chunk, so it (and its expert transfers) is skipped.  R is not normed for
                     // it (the write after the attention half normed it with this layer's FFN weights).
                     normed = false;
+                    inj_ready = false;
                     consumed = std::max(consumed, seq_start[(size_t) l + 1]);
                     give_back(consumed);
                     break;
@@ -5102,8 +5166,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
-                if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
-                else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                if (gr_unfused()) {
+                    gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
+                    inj_ready = false;
+                } else if (!normed) {
+                    gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                    inj_ready = false;
+                }
                 normed = false;
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
@@ -5115,7 +5184,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (wd->kind != core::WeightKind::Bf16InF32 || !wd->data || wd->ne0 != D || wd->ne1 != LR ||
                         wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC ||
                         !strata_pf_hcdown_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
-                                               HC, m.lo, m.inj, T, D, m.cs)) {
+                                               HC, m.lo, inj_cur, T, D, m.cs)) {
                         err = "prefill: STRATA_PF_HCDOWN could not run the hyper-connection projections";
                         return false;
                     }
@@ -5124,6 +5193,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
+                bool need_mixed_f32 = (half == 1);
+#if defined(STRATA_HAVE_DFLASH2)
+                if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)
+                    need_mixed_f32 = true;
+#endif
+                float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
                 bool upmixed = false;
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
                 if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
@@ -5149,18 +5224,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                      std::sqrt(e2 / std::max(r2, 1e-30)), emax, upmixed ? "upmix" : "upmix refused");
                     } else {
                         upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
-                                           m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                                           mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
                     }
                 }
-                if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                bool half_gated = false;
+                if (!upmixed) {
+                    if (!gr_unfused() && !m.lo16_lo && wu->q8_scale == nullptr &&
+                        wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D &&
+                        m.gemm.bf16_half(m.lo16, (const uint16_t*) wu->data,
+                                         reinterpret_cast<uint16_t*>(m.gated), T, D, LR)) {
+                        half_gated = true;
+                    } else if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) {
+                        return false;
+                    }
+                }
                 pt.mark(kPfHcInj, cs);
-                if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!hcd && !inj_ready && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                inj_ready = false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
                 } else if (gr_unfused()) {
-                    gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
+                    gr_mix(m.xn, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
+                } else if (half_gated) {
+                    gr_mix_r_half_gate(m.R, m.grs, (const float*) wn->data,
+                                       reinterpret_cast<const uint16_t*>(m.gated), mixed_out, m.mixed_bf, T, m.cs,
+                                       m.mixed_h, m.mixed_bf_lo);
                 } else {
-                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
+                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);
                 }
 
@@ -5168,6 +5258,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
                     core::NativeDense::hc_bf16_release(m.cs, 1, 0);
                 }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // --draft-tap block-input: mixed pre-attention input
+                    strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
+                                                  (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, m.cs);
+#endif
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
                     const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
@@ -5645,15 +5740,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    // the shared expert and its scalar gate
+                    // the shared expert and its scalar gate (run m.sg first while m.mixed_bf is warm in L2)
                     auto shared_expert = [&]() -> bool {
+                        if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
+                        bool sg_done = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (pf_sg_dot() && !m.mixed_bf_lo && !m.f16_io && wgi->data && wgi->ne0 == N && wgi->ne1 <= 1)
+                            sg_done = bf16_dot_rows(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, m.cs);
+#endif
+                        if (!sg_done) {
+                            m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
+                            if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
+                        }
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                         if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
-                        if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
-                        m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
-                        if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
                         return true;
                     };
                     // Only the router needs to finish before readback. Queue the shared expert afterwards
@@ -7184,6 +7286,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // a ring slot or the peer's), which STRATA_MMQ_DIRECT reads in place
                         // Few-row experts (fewrows.hpp): research switch STRATA_PF_FEWROWS, off unless set
                         static const bool fr_env = fewrows_switch(std::getenv("STRATA_PF_FEWROWS"), gp100_fp16_default(std::getenv("STRATA_PREFILL_MMQ")));
+                        const bool half_moe_ok = T > cpu_share_max() && !use_mmq && !fused_l && !fz_staged_l && lay.native &&
+                                                 !fr_env && m.gemm.f16_half_supported(kFF2, N) &&
+                                                 m.gemm.f16_half_supported(N, kFF);
                         bool fr_q_done = false;   // the layer's rows quantized to q8_1 (once per layer)
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
                             const int32_t e = order[j];
@@ -7448,6 +7553,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     return true;
                                 }
                             }
+                            const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
+                            const bool p100_moe = half_moe_ok && lay.native && !had_gu && !had_d &&
+                                p100_moe_hfma2_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, N, kFF) &&
+                                lay.fmt[(size_t) l].tail_off == 0;
+                            if (p100_moe) {
+                                const auto& ff = lay.fmt[(size_t) l];
+                                pt.mark(kPfDequant, cs);
+                                pt.mark(kPfGemmGU, cs);
+                                if (!p100_moe_hfma2_gu(ff.gu_type, blob_dev, blob_dev + ff.up_off, m.Xs + o0 * N,
+                                                       m.Hh + o0 * kFF, ne, N, kFF, m.cs)) {
+                                    err = "prefill: P100 HFMA2 expert gate/up launch failed"; return false;
+                                }
+                                moe_half_dm = true;
+                                pt.mark(kPfGemmD, cs);
+                                if (!p100_moe_hfma2_down(ff.d_type, blob_dev + ff.down_off, m.Hh + o0 * kFF,
+                                                         reinterpret_cast<uint16_t*>(m.Dm) + o0 * N, ne, kFF, N, m.cs)) {
+                                    err = "prefill: P100 HFMA2 expert down launch failed"; return false;
+                                }
+                                if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                return true;
+                            }
                             const int q = (int) (j % DQ);
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
@@ -7462,10 +7588,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
                             if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
-                            const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                             pt.mark(kPfGemmGU, cs);
-                            m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * kFF2, ne, kFF2, N);
-                            swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, m.cs);
+                            if (!m.gemm.f16_swiglu_half(m.Xs + o0 * N, m.dq_gu[q], m.Hh + o0 * kFF, ne, kFF2, N)) {
+                                m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * kFF2, ne, kFF2, N);
+                                swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, m.cs);
+                            }
+                            if (half_moe_ok) moe_half_dm = true;
                             // APR, deliberately in place on the fp16 H: hadamard_rows_f16 reads fp16, runs the
                             // butterflies in fp32 and rounds once on the store, so against an fp32 rotation the only
                             // extra error is the one fp16 rounding of the SwiGLU output before it (~2^-11 relative per
@@ -7476,7 +7604,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // gate/up input (Xs above) is handled the same way.
                             if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * kFF, ne, kFF, had_block, had_sh, m.cs);
                             pt.mark(kPfGemmD, cs);
-                            m.gemm.f16(m.Hh + o0 * kFF, m.dq_d[q], m.Dm + o0 * N, ne, N, kFF);
+                            if (half_moe_ok)
+                                m.gemm.f16_half(m.Hh + o0 * kFF, m.dq_d[q],
+                                                reinterpret_cast<uint16_t*>(m.Dm) + o0 * N, ne, N, kFF);
+                            else
+                                m.gemm.f16(m.Hh + o0 * kFF, m.dq_d[q], m.Dm + o0 * N, ne, N, kFF);
                             return true;
                         };
                         if (ws_layer) {
@@ -7558,6 +7690,185 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (!defer) give_back(consumed);
                                 }
                             };
+                            static const bool p100_group_env = [] {
+                                const char* v = std::getenv("STRATA_P100_GROUP4");
+                                return v != nullptr && v[0] == '1';
+                            }();
+                            auto p100_type_ok = [](int t) { return t == 12 || t == 13 || t == 14; };
+                            bool p100_batch = p100_group_env && stream_all && !group_gather && half_moe_ok && lay.native &&
+                                !had_gu && !had_d && lay.fmt[(size_t) l].tail_off == 0 &&
+                                p100_type_ok(lay.fmt[(size_t) l].gu_type) && p100_type_ok(lay.fmt[(size_t) l].d_type) &&
+                                on_cpu.empty() && on_peer.empty() && m.pp == nullptr &&
+                                order.size() >= 4;
+                            int p100_small = 0;
+                            for (int32_t e : order) if (m.cnt[(size_t) e] <= 1024) ++p100_small;
+                            if (p100_batch && p100_small < 2) p100_batch = false;
+                            if (p100_batch && m.p100g_x == nullptr) {
+                                const size_t xs_b = (size_t) 4 * 1024 * N * 2;
+                                const size_t wg_b = (size_t) 4 * kFF2 * N * 2;
+                                const size_t wd_b = (size_t) 8 * N * kFF * 2;
+                                const size_t gu_b = (size_t) 4 * 1024 * kFF2 * 2;
+                                const size_t h_b = (size_t) 8 * 1024 * kFF * 2;
+                                const size_t d_b = (size_t) 8 * 1024 * N * 2;
+                                void* px = nullptr; void* pwgu = nullptr; void* pwd = nullptr;
+                                void* pgu = nullptr; void* ph = nullptr; void* pd = nullptr;
+                                bool okg = cudaMalloc(&px, xs_b) == cudaSuccess && cudaMalloc(&pwgu, wg_b) == cudaSuccess &&
+                                           cudaMalloc(&pwd, wd_b) == cudaSuccess && cudaMalloc(&pgu, gu_b) == cudaSuccess &&
+                                           cudaMalloc(&ph, h_b) == cudaSuccess && cudaMalloc(&pd, d_b) == cudaSuccess;
+                                if (!okg) {
+                                    (void) cudaGetLastError();
+                                    if (px) cudaFree(px); if (pwgu) cudaFree(pwgu); if (pwd) cudaFree(pwd);
+                                    if (pgu) cudaFree(pgu); if (ph) cudaFree(ph); if (pd) cudaFree(pd);
+                                    p100_batch = false;
+                                } else {
+                                    m.p100g_x = (uint16_t*) px; m.p100g_wgu = (uint16_t*) pwgu; m.p100g_wd = (uint16_t*) pwd;
+                                    m.p100g_gu = (uint16_t*) pgu; m.p100g_h = (uint16_t*) ph; m.p100g_d = (uint16_t*) pd;
+                                    cudaMemset(m.p100g_x, 0, xs_b);
+                                    cudaMemset(m.p100g_h, 0, h_b);
+                                }
+                            }
+                            if (p100_batch) {
+                                const auto& lf = lay.fmt[(size_t) l];
+                                std::vector<const uint8_t*> blob_of(order.size(), nullptr);
+                                std::vector<int> slot_of(order.size(), -1);
+                                // acquire every expert's blob for this layer; the ring is deep enough to hold a layer
+                                for (size_t j = 0; j < order.size(); ++j) {
+                                    const int32_t e = order[j];
+                                    while (k < kend && seq[k].e < e) {
+                                        const int sl = (int) (k % (size_t) m.ring);
+                                        cudaEventRecord(m.used[sl], m.cs);
+                                        m.used_of[sl] = sl;
+                                        ++k;
+                                    }
+                                    if (k < kend && seq[k].e == e) {
+                                        const int sl = (int) (k % (size_t) m.ring);
+                                        wait_issued(k);
+                                        pt.mark(kPfWaitCopy, cs);
+                                        wait_copied(k, (size_t) sl);
+                                        blob_of[j] = m.stage_dev[sl];
+                                        slot_of[j] = sl;
+                                        ++k;
+                                    } else {
+                                        const bool r0 = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+                                        const uint8_t* bp = r0 ? m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]) : nullptr;
+                                        if (bp == nullptr) { err = "prefill: an expert is neither resident nor streamed"; return false; }
+                                        ++stats_.experts_resident;
+                                        blob_of[j] = bp;
+                                    }
+                                }
+                                std::vector<size_t> small;
+                                for (size_t j = 0; j < order.size(); ++j)
+                                    if (m.cnt[(size_t) order[j]] <= 1024) small.push_back(j);
+                                std::sort(small.begin(), small.end(), [&](size_t a, size_t b) {
+                                    const int32_t ca = m.cnt[(size_t) order[a]], cb = m.cnt[(size_t) order[b]];
+                                    return ca != cb ? ca > cb : a < b;
+                                });
+                                for (size_t j = 0; j < order.size(); ++j) {
+                                    if (m.cnt[(size_t) order[j]] <= 1024) continue;
+                                    const int32_t e = order[j];
+                                    const int64_t ne = m.cnt[(size_t) e];
+                                    const int64_t o0 = m.off[(size_t) e];
+                                    uint16_t* const gu_scratch = reinterpret_cast<uint16_t*>(m.GU);
+                                    pt.mark(kPfDequant, cs);
+                                    strata::kernels::iq_dequant_gu_f16(lf.gu_type, blob_of[j], blob_of[j] + lf.up_off,
+                                                                       lf.n_ff, lf.n_embd, m.dq_gu[0], m.cs);
+                                    pt.mark(kPfGemmGU, cs);
+                                    if (!m.gemm.f16_grouped_batched(m.dq_gu[0], m.Xs + (size_t) o0 * N, gu_scratch,
+                                                                    1, kFF2, (int) ne, N)) {
+                                        err = "prefill: large expert gate/up GEMM failed"; return false;
+                                    }
+                                    m.gemm.f16_group_swiglu(gu_scratch, m.Hh + (size_t) o0 * kFF, (int) ne, kFF);
+                                    pt.mark(kPfGemmD, cs);
+                                    strata::kernels::iq_dequant_f16(lf.d_type, blob_of[j] + lf.down_off, N * kFF,
+                                                                    m.dq_d[0], m.cs);
+                                    if (!m.gemm.f16_grouped_batched(m.dq_d[0], m.Hh + (size_t) o0 * kFF,
+                                                                    reinterpret_cast<uint16_t*>(m.Dm) + (size_t) o0 * N,
+                                                                    1, N, (int) ne, kFF)) {
+                                        err = "prefill: large expert down GEMM failed"; return false;
+                                    }
+                                    const int sl = slot_of[j];
+                                    if (sl >= 0) {
+                                        cudaEventRecord(m.used[sl], m.cs);
+                                        m.used_of[sl] = sl;
+                                    }
+                                    moe_half_dm = true;
+                                }
+                                constexpr size_t DGROUP = 8;
+                                for (size_t b0 = 0; b0 < small.size(); b0 += DGROUP) {
+                                    const size_t bn = std::min<size_t>(DGROUP, small.size() - b0);
+                                    const uint8_t* blobs[8] = {};
+                                    int slots[8] = {};
+                                    bool streamed[8] = {};
+                                    int64_t offs[8] = {};
+                                    int nes[8] = {};
+                                    int tpad_d = 0;
+                                    for (size_t g = 0; g < bn; ++g) {
+                                        const size_t j = small[b0 + g];
+                                        const int32_t e = order[j];
+                                        offs[g] = m.off[(size_t) e];
+                                        nes[g] = (int) m.cnt[(size_t) e];
+                                        if (nes[g] > tpad_d) tpad_d = nes[g];
+                                        blobs[g] = blob_of[j];
+                                        slots[g] = slot_of[j];
+                                        streamed[g] = slots[g] >= 0;
+                                    }
+                                    pt.mark(kPfDequant, cs);
+                                    for (size_t g = 0; g < bn; ++g)
+                                        strata::kernels::iq_dequant_f16(lf.d_type, blobs[g] + lf.down_off, N * kFF,
+                                                                        m.p100g_wd + g * N * kFF, m.cs);
+                                    for (size_t gg = 0; gg < bn; gg += 4) {
+                                        const size_t gn = std::min<size_t>(4, bn - gg);
+                                        int tpad_g = 0;
+                                        for (size_t g = 0; g < gn; ++g)
+                                            if (nes[gg + g] > tpad_g) tpad_g = nes[gg + g];
+                                        for (size_t g = 0; g < gn; ++g) {
+                                            strata::kernels::iq_dequant_gu_f16(lf.gu_type, blobs[gg + g],
+                                                                               blobs[gg + g] + lf.up_off,
+                                                                               lf.n_ff, lf.n_embd,
+                                                                               m.p100g_wgu + g * kFF2 * N, m.cs);
+                                            if (cudaMemcpyAsync(m.p100g_x + g * tpad_g * N,
+                                                                m.Xs + (size_t) offs[gg + g] * N,
+                                                                (size_t) nes[gg + g] * N * 2,
+                                                                cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                                                err = "prefill: grouped expert gather copy failed"; return false;
+                                            }
+                                            if (streamed[gg + g]) {
+                                                cudaEventRecord(m.used[slots[gg + g]], m.cs);
+                                                m.used_of[slots[gg + g]] = slots[gg + g];
+                                            }
+                                        }
+                                        pt.mark(kPfGemmGU, cs);
+                                        if (!m.gemm.f16_grouped_batched(m.p100g_wgu, m.p100g_x, m.p100g_gu, (int) gn,
+                                                                        kFF2, tpad_g, N)) {
+                                            err = "prefill: grouped expert gate/up GEMM failed"; return false;
+                                        }
+                                        for (size_t g = 0; g < gn; ++g)
+                                            m.gemm.f16_group_swiglu(m.p100g_gu + g * tpad_g * kFF2,
+                                                                    m.p100g_h + (gg + g) * tpad_d * kFF, nes[gg + g], kFF);
+                                    }
+                                    pt.mark(kPfGemmD, cs);
+                                    if (!m.gemm.f16_grouped_batched(m.p100g_wd, m.p100g_h, m.p100g_d, (int) bn,
+                                                                    N, tpad_d, kFF)) {
+                                        err = "prefill: grouped expert down GEMM failed"; return false;
+                                    }
+                                    for (size_t g = 0; g < bn; ++g) {
+                                        if (cudaMemcpyAsync(reinterpret_cast<uint16_t*>(m.Dm) + (size_t) offs[g] * N,
+                                                            m.p100g_d + g * tpad_d * N,
+                                                            (size_t) nes[g] * N * 2, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                                            err = "prefill: grouped expert scatter copy failed"; return false;
+                                        }
+                                    }
+                                    moe_half_dm = true;
+                                }
+                                while (k < kend) {
+                                    const int sl = (int) (k % (size_t) m.ring);
+                                    cudaEventRecord(m.used[sl], m.cs);
+                                    m.used_of[sl] = sl;
+                                    ++k;
+                                }
+                                consumed = k;
+                                give_back(consumed);
+                            } else
                             for (size_t j = 0; j < order.size(); ++j) {
                                 const int32_t e = order[j];
                                 release_to(e);
@@ -7619,17 +7930,45 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!m.pp->p2p && !m.pp->sums)
                             copy_f32_wide(m.Dm + (size_t) m.pp->back_at * N, m.pp->host_rows, m.pp->back_rows * N, m.cs);
                     }
-                    if (peer_now && m.pp->sums && m.pp->f16)
-                        moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
-                    else if (peer_now && m.pp->sums)
-                        moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
-                    else if (dm16_used && rows_cpu == 0)
-                        moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
-                    else
-                        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
-                                    use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr);   // (fz_staged_l: the fused kernels applied s_down already)
+                    static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
+                    const bool row_sd_on = use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off;
+                    bool combine_deferred = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    {
+                        const bool next_ex_m = (l + 1 < LE);
+                        const int64_t nl_m = l + 1;
+                        const bool steered_m = strata::kernels::cvec().covers(l);
+                        const bool fuse_m = !gr_unfused() && next_ex_m && !(nl_m == 1 && ple_on) && !steered_m;
+                        auto ranges_overlap = [](const void* a, size_t asz, const void* b, size_t bsz) -> bool {
+                            if (!a || !b || asz == 0 || bsz == 0) return false;
+                            const uintptr_t a0 = reinterpret_cast<uintptr_t>(a), a1 = a0 + asz;
+                            const uintptr_t b0 = reinterpret_cast<uintptr_t>(b), b1 = b0 + bsz;
+                            return a0 < b1 && b0 < a1;
+                        };
+                        const size_t xn16_bytes = (size_t) T * (size_t) ldx * sizeof(uint16_t);
+                        const bool xn16_safe =
+                            !ranges_overlap(m.xn16, xn16_bytes, m.Dm, (size_t) T * K * N * sizeof(float)) &&
+                            !ranges_overlap(m.xn16, xn16_bytes, m.slot_dev, (size_t) T * K * sizeof(int32_t)) &&
+                            !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * K * sizeof(float)) &&
+                            !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
+                            !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
+                        combine_deferred = !peer_now && !dbg_nan && !row_sd_on && !dm16_used &&
+                                           !m.xn16_lo && xn16_safe && pf_fuse_combine_write_on() && T >= 64 && fuse_m;
+                    }
+#endif
+                    if (!combine_deferred) {
+                        if (peer_now && m.pp->sums && m.pp->f16)
+                            moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
+                        else if (peer_now && m.pp->sums)
+                            moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
+                        else if ((dm16_used || moe_half_dm) && rows_cpu == 0)
+                            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                        else
+                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
+                                        row_sd_on ? m.row_sd : nullptr);
+                    }
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
-                    if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {
+                    if (dbg_nan) {
                         cudaStreamSynchronize(m.cs);
                         auto bad = [&](const float* d, int64_t n) {
                             std::vector<float> h((size_t) n);
@@ -7654,6 +7993,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::fprintf(stderr, "strata dbg: layer %lld: non-finite shared %lld sg %lld w %lld\n", (long long) l, (long long) bsh, (long long) bsg, (long long) bw);
                         }
                     }
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    moe_combine_deferred = combine_deferred;
+#endif
                 }
                 pt.mark(kPfHcWrite, cs);   // the write-back (and the next half's norm) on its own line; it used to be charged to the phase before
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
@@ -7668,10 +8010,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                       strata::kernels::cvec_tables(&cv_dir, &cv_s, &cv_on);
                 const bool fuse = !gr_unfused() && nl < LE && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
                 const core::WeightRef* wnn = nullptr;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const core::WeightRef* win = nullptr;
+#endif
                 if (fuse) {
                     const core::LayerView vn(*m.wt, nl);
                     wnn = need(vn, half == 0 ? "hc_ffn_norm.weight" : "hc_attn_norm.weight", err);
                     if (!wnn) return false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (!cv_fused && !m.xn16_lo && !xf16 && !pf_hcdown() && pf_fuse_inject_mode() > 0 && T >= 64 && inj_alt != nullptr) {
+                        const core::WeightRef* cand = need(vn, half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight", err);
+                        if (!cand) return false;
+                        if (cand->kind == core::WeightKind::Bf16InF32 && cand->data && cand->q8_scale == nullptr &&
+                            cand->ne0 == D && cand->ne1 == HC) {
+                            win = cand;
+                        }
+                    }
+#endif
                 }
                 if (wnn && cv_fused) {
                     // STRATA_CVEC_FUSE_CHECK=N: on the first N fused writes, also run the three-kernel path on a copy
@@ -7684,10 +8039,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMalloc(&Rc, (size_t) T * D * 4); cudaMalloc(&rc, (size_t) T * HC * 4);
                         cudaMalloc(&xc, (size_t) T * D * 2);
                         cudaMemcpyAsync(Rc, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs);
-                        gr_write(Rc, m.bo, m.inj, HC, T, m.cs);
+                        gr_write(Rc, m.bo, inj_cur, HC, T, m.cs);
                         strata::kernels::cvec_apply(Rc, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
                         gr_norm_rs(Rc, (const float*) wnn->data, EPS, rc, xc, T, m.cs, nullptr, D, xf16);
-                        gr_write_cvec_norm_rs(m.R, m.bo, m.inj, HC, cv_dir + l * N, cv_s + l, cv_on,
+                        gr_write_cvec_norm_rs(m.R, m.bo, inj_cur, HC, cv_dir + l * N, cv_s + l, cv_on,
                                               strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs,
                                               m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
                         std::vector<float> a((size_t) T * D), b((size_t) T * D), ra((size_t) T * HC), rb((size_t) T * HC);
@@ -7706,21 +8061,63 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                      std::memcmp(ra.data(), rb.data(), ra.size() * 4) ? "DIFFERS" : "identical",
                                      std::memcmp(xa.data(), xb.data(), xa.size() * 2) ? "DIFFERS" : "identical");
                     } else
-                    gr_write_cvec_norm_rs(m.R, m.bo, m.inj, HC, cv_dir + l * N, cv_s + l, cv_on,
+                    gr_write_cvec_norm_rs(m.R, m.bo, inj_cur, HC, cv_dir + l * N, cv_s + l, cv_on,
                                           strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs, m.xn16,
                                           T, m.cs, m.xn16_lo, ldx, xf16);
                     normed = true;
                 } else if (wnn) {
-                    gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
-                                     m.xn16_lo, ldx, xf16);
+                    bool wrote = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (half == 1 && moe_combine_deferred) {
+                        if (win) {
+                            wrote = moe_half_dm
+                                ? gr_combine_f16_write_norm_rs_inject(
+                                      m.R, reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg,
+                                      inj_cur, HC, (const float*) wnn->data, (const uint16_t*) win->data, EPS,
+                                      m.grs, m.xn16, inj_alt, T, m.cs, m.xn16_lo, ldx, xf16)
+                                : gr_combine_f32_write_norm_rs_inject(
+                                      m.R, m.Dm, m.slot_dev, m.w, m.shared, m.sg,
+                                      inj_cur, HC, (const float*) wnn->data, (const uint16_t*) win->data, EPS,
+                                      m.grs, m.xn16, inj_alt, T, m.cs, m.xn16_lo, ldx, xf16);
+                            if (wrote) { std::swap(inj_cur, inj_alt); inj_ready = true; }
+                        }
+                        if (!wrote) {
+                            wrote = moe_half_dm
+                                ? gr_combine_f16_write_norm_rs(
+                                      m.R, reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg,
+                                      inj_cur, HC, (const float*) wnn->data, EPS,
+                                      m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16)
+                                : gr_combine_f32_write_norm_rs(
+                                      m.R, m.Dm, m.slot_dev, m.w, m.shared, m.sg,
+                                      inj_cur, HC, (const float*) wnn->data, EPS,
+                                      m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                        }
+                        if (!wrote) {
+                            if (moe_half_dm)
+                                moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg,
+                                              m.bo, T, m.cs);
+                            else
+                                moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
+                        }
+                    } else if (win) {
+                        wrote = gr_write_norm_rs_inject(m.R, m.bo, inj_cur, HC, (const float*) wnn->data,
+                                                        (const uint16_t*) win->data, EPS, m.grs, m.xn16, inj_alt,
+                                                        T, m.cs, m.xn16_lo, ldx, xf16);
+                        if (wrote) { std::swap(inj_cur, inj_alt); inj_ready = true; }
+                    }
+#endif
+                    if (!wrote) {
+                        gr_write_norm_rs(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
+                                         m.xn16_lo, ldx, xf16);
+                    }
                     normed = true;
                 } else {
-                    gr_write(m.R, m.bo, m.inj, HC, T, m.cs);
+                    gr_write(m.R, m.bo, inj_cur, HC, T, m.cs);
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
 #if defined(STRATA_HAVE_DFLASH2)
-                if (half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
+                if (half == 1 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_local_.size() * N, N,
                                                   (int) HC, (int) tap_rows, m.cs);
 #endif
@@ -9043,7 +9440,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             return false;
         }
         tap_slot.assign((size_t) g.n_layers, -1);
-        for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot[(size_t) tap_layers_[i]] = (int) i;
+        const auto tap_style = tap_block_ ? core::tap_plan::Style::BlockInput : core::tap_plan::Style::Output;
+        const std::vector<int> tap_mapped = core::tap_plan::stage_layers(tap_layers_, tap_style, (int) LB, (int) LE, (int) g.n_layers);
+        for (size_t i = 0; i < tap_mapped.size(); ++i) tap_slot[(size_t) tap_mapped[i]] = (int) i;
     } else if (!tap_layers_.empty()) {
         err = "prefill (layer-major): the DFlash2 taps are not supported for this read";
         return false;
@@ -9158,7 +9557,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (strata::kernels::cvec().covers(l - 1))
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
 #if defined(STRATA_HAVE_DFLASH2)
-                    if (tap_on && tap_slot[(size_t) (l - 1)] >= 0) {   // layer l - 1 is complete: its tapped rows of this sub-chunk, mean of the streams
+                    if (tap_on && !tap_block_ && tap_slot[(size_t) (l - 1)] >= 0) {   // layer l - 1 is complete: its tapped rows of this sub-chunk, mean of the streams
                         const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));
                         if (lo < T)
                             strata::kernels::df2_tap_rows(m.R + lo * D,
@@ -9314,6 +9713,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
                     }
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (half == 0 && tap_on && tap_block_ && tap_slot[(size_t) l] >= 0) {   // --draft-tap block-input: mixed pre-attention input
+                        const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));
+                        if (lo < T)
+                            strata::kernels::df2_tap_rows(m.mixed + lo * N,
+                                                          tap_dev_ + (size_t) (t0 + lo - tap_s0) * tap_layers_.size() * (size_t) N + (size_t) tap_slot[(size_t) l] * (size_t) N,
+                                                          (int64_t) tap_layers_.size() * N, N, 1, (int) (T - lo), cs);
+                    }
+#endif
                     if (half == 0 && !core::is_qsa_layer(g, l)) {
                         // ======================= GDN (run_impl's) =======================
                         const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),

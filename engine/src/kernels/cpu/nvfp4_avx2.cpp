@@ -78,14 +78,17 @@ constexpr int kMaxBlocks = 64;   // rows of up to 4096 values (n_embd 2560)
 // the weights: one expert's gate+up, 8 tokens, 0.415 ms in passes of 4 + 4, 0.352 in one of 8 (5 6 7 alike)
 constexpr int kMaxW = 8;
 
-struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once per call, reused by every row
+struct Acts {   // per token and block, L1D-packed Q8_0 weights and scales; built once per call, reused by every row
     int nt = 0, nb = 0;
-    const block_q8_0* y[kMaxW] = {};
-    float dy[kMaxW * kMaxBlocks * 2];
+    alignas(32) __m256i qs[kMaxBlocks * 2 * kMaxW];
+    alignas(32) float dy[kMaxBlocks * 2 * kMaxW];
     Acts(const void* const* act, int nt_, int nb_) : nt(nt_), nb(nb_) {
-        for (int t = 0; t < nt; ++t) {
-            y[t] = (const block_q8_0*) act[t];
-            for (int ib = 0; ib < 2 * nb; ++ib) dy[(size_t) t * 2 * nb + ib] = h2f(y[t][ib].d);
+        for (int b = 0; b < 2 * nb; ++b) {
+            for (int t = 0; t < nt; ++t) {
+                const block_q8_0* yb = ((const block_q8_0*) act[t]) + b;
+                _mm256_store_si256(qs + b * nt + t, _mm256_loadu_si256((const __m256i*) yb->qs));
+                dy[b * nt + t] = h2f(yb->d);
+            }
         }
     }
 };
@@ -106,15 +109,17 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
         // ue4m3(d[s]) * d_q8, rounded the same
         const __m256 u01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x[ib].d[0]]));
         const __m256 u23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].d[3]]), _mm_set1_ps(kUe4m3.v[x[ib].d[2]]));
+        const __m256i* q0_ptr = a.qs + (2 * ib) * NT;
+        const __m256i* q1_ptr = a.qs + (2 * ib + 1) * NT;
+        const float* dy0 = a.dy + (2 * ib) * NT;
+        const float* dy1 = a.dy + (2 * ib + 1) * NT;
         for (int t = 0; t < NT; ++t) {
-            const block_q8_0* yb = a.y[t] + 2 * ib;
-            const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb[0].qs);
-            const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb[1].qs);
+            const __m256i q01 = _mm256_load_si256(q0_ptr + t);
+            const __m256i q23 = _mm256_load_si256(q1_ptr + t);
             const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a01, _mm256_sign_epi8(q01, v01)), ones);
             const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a23, _mm256_sign_epi8(q23, v23)), ones);
-            const float* dy = a.dy + (size_t) t * 2 * a.nb + 2 * ib;
-            const __m256 s01 = _mm256_mul_ps(u01, _mm256_broadcast_ss(dy));
-            const __m256 s23 = _mm256_mul_ps(u23, _mm256_broadcast_ss(dy + 1));
+            const __m256 s01 = _mm256_mul_ps(u01, _mm256_broadcast_ss(dy0 + t));
+            const __m256 s23 = _mm256_mul_ps(u23, _mm256_broadcast_ss(dy1 + t));
             acc[t] = _mm256_fmadd_ps(s01, _mm256_cvtepi32_ps(p1), acc[t]);
             acc[t] = _mm256_fmadd_ps(s23, _mm256_cvtepi32_ps(p2), acc[t]);
         }
@@ -123,12 +128,66 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
 }
 
 template <int NT>
+inline void row2_dot(const uint8_t* row0, const uint8_t* row1, const Acts& a, float* res0, float* res1) {
+    const __m128i kv = _mm_loadu_si128((const __m128i*) kvalues_fp4);
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc0[NT], acc1[NT];
+    for (int t = 0; t < NT; ++t) {
+        acc0[t] = _mm256_setzero_ps();
+        acc1[t] = _mm256_setzero_ps();
+    }
+    const block_nvfp4* x0 = (const block_nvfp4*) row0;
+    const block_nvfp4* x1 = (const block_nvfp4*) row1;
+    const int prefetch_ahead = prefetch_distance();
+    for (int ib = 0; ib < a.nb; ++ib) {
+        if (prefetch_ahead > 0) {
+            _mm_prefetch((const char*) (x0 + ib) + prefetch_ahead, _MM_HINT_T0);
+            _mm_prefetch((const char*) (x1 + ib) + prefetch_ahead, _MM_HINT_T0);
+        }
+        const __m256i v0_01 = values32(x0[ib].qs, kv), v0_23 = values32(x0[ib].qs + 16, kv);
+        const __m256i v1_01 = values32(x1[ib].qs, kv), v1_23 = values32(x1[ib].qs + 16, kv);
+        const __m256i a0_01 = _mm256_sign_epi8(v0_01, v0_01), a0_23 = _mm256_sign_epi8(v0_23, v0_23);
+        const __m256i a1_01 = _mm256_sign_epi8(v1_01, v1_01), a1_23 = _mm256_sign_epi8(v1_23, v1_23);
+        const __m256 u0_01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x0[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x0[ib].d[0]]));
+        const __m256 u0_23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x0[ib].d[3]]), _mm_set1_ps(kUe4m3.v[x0[ib].d[2]]));
+        const __m256 u1_01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x1[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x1[ib].d[0]]));
+        const __m256 u1_23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x1[ib].d[3]]), _mm_set1_ps(kUe4m3.v[x1[ib].d[2]]));
+        const __m256i* q0_ptr = a.qs + (2 * ib) * NT;
+        const __m256i* q1_ptr = a.qs + (2 * ib + 1) * NT;
+        const float* dy0 = a.dy + (2 * ib) * NT;
+        const float* dy1 = a.dy + (2 * ib + 1) * NT;
+        for (int t = 0; t < NT; ++t) {
+            const __m256i q01 = _mm256_load_si256(q0_ptr + t);
+            const __m256i q23 = _mm256_load_si256(q1_ptr + t);
+            const __m256 dy0v = _mm256_broadcast_ss(dy0 + t);
+            const __m256 dy1v = _mm256_broadcast_ss(dy1 + t);
+            const __m256i p0_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a0_01, _mm256_sign_epi8(q01, v0_01)), ones);
+            const __m256i p0_2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a0_23, _mm256_sign_epi8(q23, v0_23)), ones);
+            const __m256i p1_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a1_01, _mm256_sign_epi8(q01, v1_01)), ones);
+            const __m256i p1_2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a1_23, _mm256_sign_epi8(q23, v1_23)), ones);
+            acc0[t] = _mm256_fmadd_ps(_mm256_mul_ps(u0_01, dy0v), _mm256_cvtepi32_ps(p0_1), acc0[t]);
+            acc0[t] = _mm256_fmadd_ps(_mm256_mul_ps(u0_23, dy1v), _mm256_cvtepi32_ps(p0_2), acc0[t]);
+            acc1[t] = _mm256_fmadd_ps(_mm256_mul_ps(u1_01, dy0v), _mm256_cvtepi32_ps(p1_1), acc1[t]);
+            acc1[t] = _mm256_fmadd_ps(_mm256_mul_ps(u1_23, dy1v), _mm256_cvtepi32_ps(p1_2), acc1[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        res0[t] = hsum8(acc0[t]);
+        res1[t] = hsum8(acc1[t]);
+    }
+}
+
+template <int NT>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, float* const* ff, int r0, int r1,
              float sg, float su) {
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot<NT>(blob + (size_t) r * gu_row, a, g);
-        row_dot<NT>(blob + up_off + (size_t) r * gu_row, a, u);
+        if constexpr (NT <= 3) {
+            row2_dot<NT>(blob + (size_t) r * gu_row, blob + up_off + (size_t) r * gu_row, a, g, u);
+        } else {
+            row_dot<NT>(blob + (size_t) r * gu_row, a, g);
+            row_dot<NT>(blob + up_off + (size_t) r * gu_row, a, u);
+        }
         for (int t = 0; t < NT; ++t) {   // native_gu_rows' ggml path, operation for operation
             const float gs = g[t] * sg, us = u[t] * su;
             ff[t][r] = (gs / (1.f + std::exp(-gs))) * us;
@@ -138,8 +197,20 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, f
 
 template <int NT>
 void dot_rows(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* out, int r0, int r1, float scale) {
+    int r = r0;
+    if constexpr (NT <= 3) {
+        float res0[NT], res1[NT];
+        for (; r + 1 < r1; r += 2) {
+            const uint8_t* wr0 = w + (size_t) r * row_bytes;
+            row2_dot<NT>(wr0, wr0 + row_bytes, a, res0, res1);
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = res0[t] * scale;
+                out[t][r + 1] = res1[t] * scale;
+            }
+        }
+    }
     float res[NT];
-    for (int r = r0; r < r1; ++r) {
+    for (; r < r1; ++r) {
         row_dot<NT>(w + (size_t) r * row_bytes, a, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t] * scale;
     }

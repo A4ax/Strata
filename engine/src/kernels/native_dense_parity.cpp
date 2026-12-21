@@ -118,6 +118,8 @@ int run_case(const T& t, int n_in, int n_out, int seed) {
         std::printf("%-8s n_in %-5d native_mmvq: NOT SUPPORTED\n", t.name, n_in);
         ++fails;
     } else {
+        const bool packed_sm60 = (t.type == GGML_TYPE_Q8_0 && k::native_q8_0_inplace_enabled() &&
+                                  k::native_q8_0_sm60_pack_quiet(dw, n_in, n_out, t.name));
         for (int nc : {1, 2, 3, 4, 8}) {
             cudaMemset(dy, 0xff, (size_t) NC * n_out * 4);
             k::native_quantize_q8_1(dx, dxq, n_in, nc, s);
@@ -132,6 +134,7 @@ int run_case(const T& t, int n_in, int n_out, int seed) {
             if (nc == 1) y1.assign(got.begin(), got.end());
             else if (std::memcmp(got.data(), y1.data(), y1.size() * 4) != 0) cols_equal = false;
         }
+        if (packed_sm60) k::native_q8_0_sm60_release(dw);
         if (!cols_equal) ++fails;
         std::snprintf(line, sizeof line, "decode rel %.2e (1-8 cols), col0 same as 1 col: %s;", worst, cols_equal ? "yes" : "NO");
         res += line;

@@ -410,6 +410,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(native_dense_hc_default_test PRIVATE strata_engine)
     add_test(NAME native_dense_hc_default_test COMMAND native_dense_hc_default_test)
     set_tests_properties(native_dense_hc_default_test PROPERTIES TIMEOUT 60)
+    add_executable(native_dense_zero_heads_test tests/core/native_dense_zero_heads_test.cpp)
+    target_link_libraries(native_dense_zero_heads_test PRIVATE strata_engine)
+    add_test(NAME native_dense_zero_heads_test COMMAND native_dense_zero_heads_test)
+    set_tests_properties(native_dense_zero_heads_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # #369: per-layer admission on a sized (native pack) cache starts each layer in its own range
     add_executable(expert_cache_per_layer_test tests/core/expert_cache_per_layer_test.cpp)
     target_link_libraries(expert_cache_per_layer_test PRIVATE strata_engine)
@@ -481,7 +485,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp src/prefill/p100_moe_hfma2.cu)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)

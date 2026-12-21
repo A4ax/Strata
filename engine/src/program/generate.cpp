@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/tap_plan.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -62,6 +63,7 @@
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/coupled_draft.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/pinned.hpp"
@@ -81,6 +83,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/cpu/cpu_warm.hpp"
 #include "strata/kernels/cpu/card_node.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
 #include "strata/platform/home_cpus.hpp"
@@ -679,6 +682,10 @@ bool refill_blocking() {
     static const bool v = std::getenv("STRATA_REFILL_BLOCKING") != nullptr;
     return v;
 }
+bool refill_defer_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_REFILL_DEFER"); return e != nullptr && e[0] != '0'; }();
+    return v;
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -1188,6 +1195,10 @@ struct Options {
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
     std::string draft, draft_model;
+    /// --draft-tap output|block-input (with --draft dflash2; CUDA / HIP): which tensor of each target layer the pack reads (core/tap_plan.hpp).
+    /// output (the default) is the layer's completed output, the mean of the hc streams - every pinned pack (incoai/Flash-Next).  block-input is the
+    /// NEXT layer's input, after its hyper-connection mix and per-stream norm and before attention - the RadixArk/Qwen4-DFlash2 and SGLang taps.
+    bool draft_tap_block = false;
     /// --draft-fallback mtp|none (with --draft dflash2): none = the MTP layer is NOT loaded, DFlash2 is the only drafter (the draft vocabulary still comes
     /// from <mtp>/draft_vocab.bin).  A DFlash2 that cannot start then ends the start with an error: nothing drafts instead.  A per-run choice, not a per-round one.
     /// Unset: `--draft dflash2` means none (the owner's order: the DFlash2 and the MTP layer are never loaded together unless asked); `--draft auto` needs both.
@@ -1364,6 +1375,9 @@ void usage() {
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
+                 "  --draft-tap output|block-input  which tensor of each target layer PACK reads (default output: the layer's completed output, the\n"
+                 "                       mean of the hc streams, every pinned pack; block-input: the next layer's input after its hyper-connection mix\n"
+                 "                       and per-stream norm, before attention - the RadixArk/Qwen4-DFlash2 tap) (CUDA / HIP)\n"
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = the MTP layer is not loaded at all, DFlash2 is the only drafter and a DFlash2 that cannot start is an error;\n"
                  "                       mtp = load both, the MTP drafts if DFlash2 cannot start (--draft auto always loads both)\n"
                  "                       (the MTP layer's ~0.9 GiB of VRAM goes to the expert cache; --mtp DIR is still needed for DIR/draft_vocab.bin)\n"
@@ -1604,7 +1618,16 @@ struct Drive {
     strata::core::FileExpertSource* l3_src = nullptr;
     const strata::core::ArenaExpertSource* l3_arena = nullptr;
     int l3_top = 4;
+    /// STRATA_CPU_WARM=1..4 (opt-in, default 0): Basalt-style 4-bit router L3 pre-warming on parked workers.
+    strata::kernels::cpu::CpuWarm cpu_warm;
 };
+
+static const uint8_t* warm_blob_file(void* ctx, int layer, int expert) {
+    return ((strata::core::FileExpertSource*) ctx)->resident_blob(layer, expert);
+}
+static const uint8_t* warm_blob_arena(void* ctx, int layer, int expert) {
+    return ((const strata::core::ArenaExpertSource*) ctx)->blob_at(layer, expert);
+}
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
                 float* out) {
@@ -1661,6 +1684,11 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
         if (fsrc != nullptr) q.blob = [fsrc, nl](int e) { return fsrc->resident_blob(nl, e); };
         else q.blob = [asrc, nl](int e) { return asrc->blob_at(nl, e); };
         t->d.pool->prefetch_next(q, x_f, t->d.host_res + (size_t) nl * (size_t) t->d.n_expert);
+    } else if (t->cpu_warm.enabled() && !t->d.failed && t->d.host_res != nullptr && layer + 1 < t->cpu_warm.n_layers) {
+        const int64_t nl = layer + 1;
+        const auto& nfmt = strata::kernels::cpu::expert_layout().fmt[(size_t) nl];
+        t->cpu_warm.trigger((int) nl, x_f, (int) n_tok, (int) k,
+                            t->d.host_res + (size_t) nl * (size_t) t->d.n_expert, nfmt.down_off, nfmt.bytes);
     }
     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
     // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
@@ -4274,6 +4302,21 @@ int main(int argc, char** argv) {
         else if (a == "--draft-mtp-spec") { o.draft_mtp_spec = std::max(2, std::atoi(next("--draft-mtp-spec"))); o.draft_mtp_spec_set = true; }
         else if (a == "--draft-mtp-min-p") o.draft_mtp_min_p = std::clamp(std::atof(next("--draft-mtp-min-p")), 0.0, 1.0);
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-tap") {
+            const std::string v = next("--draft-tap");
+#if defined(STRATA_GPU_METAL)
+            if (v != "output") {   // the Metal window writes each layer's completed output itself (metal/src/engine/window.cpp); nothing there takes the block input
+                std::fprintf(stderr, "strata generate: --draft-tap block-input is not implemented on the Metal engine (its taps are the layer's completed output)\n");
+                return 2;
+            }
+#else
+            if (v == "block-input" || v == "block_input" || v == "block") o.draft_tap_block = true;
+            else if (v != "output") {
+                std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
+                return 2;
+            }
+#endif
+        }
         else if (a == "--draft-fallback") {
             o.draft_fallback = next("--draft-fallback");
             if (o.draft_fallback != "mtp" && o.draft_fallback != "none") {
@@ -8399,6 +8442,15 @@ int main(int argc, char** argv) {
             if (why == nullptr) {
                 if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err)) {
                     use_df2 = true;
+                    // --draft-tap block-input reads the NEXT layer's input, so every pack tap needs a layer after it; the drafter allocated a landing row
+                    // for each tap and the verifier must keep exactly those (core/tap_plan.hpp).  A pack whose last target layer is the model's last-but-one
+                    // cannot be served this way: said once, and the start ends rather than the drafter silently reading a stale tap row.
+                    if (o.draft_tap_block && strata::core::tap_plan::total(df2.tap_layers(), (int) g.n_layers) != (int) df2.tap_layers().size()) {
+                        std::fprintf(stderr, "strata generate: --draft-tap block-input: %s names a target layer of the model's last two (%zu taps, %d layers); "
+                                             "the layer after it is not there, so the drafter's tap rows would be short\n",
+                                     o.draft_model.c_str(), df2.tap_layers().size(), (int) g.n_layers);
+                        return 1;
+                    }
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md, RESULTS-CONF.md 11-08; the numbers are in core/draft_cap.hpp): Strix Halo 8, Blackwell cc 12.0 with
                     // at least 48 GB 8, other Blackwell 6; a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
                     // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
@@ -10649,6 +10701,64 @@ int main(int argc, char** argv) {
             } else {
                 (void) cudaGetLastError();
                 std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)\n");
+            }
+        }
+        // STRATA_CPU_WARM=1..4 (opt-in, default 0): Basalt-style 4-bit router L3 pre-warming on parked workers.
+        // Works with STRATA_POOL_DEP=1 (unlike STRATA_L3_PF, which needs static slices).
+        if (const char* warm_env = std::getenv("STRATA_CPU_WARM"); warm_env != nullptr && std::atoi(warm_env) > 0) {
+            const int warm_top = std::max(1, std::min(strata::kernels::cpu::CpuWarm::kMaxTop, std::atoi(warm_env)));
+            auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
+            auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
+            bool ok = !o.no_pool && !pool.static_slices() && strata::kernels::cpu::expert_layout().native &&
+                      stages.empty() && pool.workers() > 1 && (fsrc != nullptr || asrc != nullptr) &&
+                      g.n_expert <= strata::kernels::cpu::CpuWarm::kMaxExperts && (g.n_embd % 32) == 0;
+            strata::kernels::cpu::CpuWarm::BlobFn bfn = fsrc != nullptr ? &warm_blob_file : &warm_blob_arena;
+            void* bctx = fsrc != nullptr ? (void*) fsrc : (void*) asrc;
+            if (ok) {
+                const strata::core::WeightRef* w0 = wt.find("blk.0.ffn_gate_inp.weight");
+                const bool is_bf16 = w0 != nullptr && w0->kind == strata::core::WeightKind::Bf16InF32 &&
+                                     w0->bytes == (uint64_t) (g.n_expert * g.n_embd) * 2;
+                const bool is_f32 = w0 != nullptr && w0->kind == strata::core::WeightKind::F32 &&
+                                    w0->bytes == (uint64_t) (g.n_expert * g.n_embd) * 4;
+                if (is_bf16) {
+                    std::vector<std::vector<uint16_t>> host_r((size_t) g.n_layers);
+                    std::vector<const uint16_t*> ptrs((size_t) g.n_layers, nullptr);
+                    for (int64_t l = 0; l < g.n_layers && ok; ++l) {
+                        const strata::core::WeightRef* w = wt.find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
+                        ok = w != nullptr && w->kind == strata::core::WeightKind::Bf16InF32 &&
+                             w->bytes == (uint64_t) (g.n_expert * g.n_embd) * 2;
+                        if (!ok) break;
+                        host_r[(size_t) l].resize((size_t) (g.n_expert * g.n_embd));
+                        ok = cudaMemcpy(host_r[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+                        ptrs[(size_t) l] = host_r[(size_t) l].data();
+                    }
+                    if (ok) ok = drive.cpu_warm.init_bf16((int) g.n_layers, (int) g.n_expert, (int) g.n_embd,
+                                                          ptrs.data(), &pool, bfn, bctx, warm_top);
+                } else if (is_f32) {
+                    std::vector<std::vector<float>> host_r((size_t) g.n_layers);
+                    std::vector<const float*> ptrs((size_t) g.n_layers, nullptr);
+                    for (int64_t l = 0; l < g.n_layers && ok; ++l) {
+                        const strata::core::WeightRef* w = wt.find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
+                        ok = w != nullptr && w->kind == strata::core::WeightKind::F32 &&
+                             w->bytes == (uint64_t) (g.n_expert * g.n_embd) * 4;
+                        if (!ok) break;
+                        host_r[(size_t) l].resize((size_t) (g.n_expert * g.n_embd));
+                        ok = cudaMemcpy(host_r[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+                        ptrs[(size_t) l] = host_r[(size_t) l].data();
+                    }
+                    if (ok) ok = drive.cpu_warm.init_f32((int) g.n_layers, (int) g.n_expert, (int) g.n_embd,
+                                                         ptrs.data(), &pool, bfn, bctx, warm_top);
+                } else {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                const double mib = (double) (drive.cpu_warm.rq.size() + drive.cpu_warm.rs.size() * sizeof(float)) / (1024.0 * 1024.0);
+                std::fprintf(stderr, "strata generate: CPU L3 warm-up on (STRATA_CPU_WARM=%d): 4-bit routers %.1f MiB in RAM\n",
+                             warm_top, mib);
+            } else {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata generate: CPU L3 warm-up off (needs RAM copy, native experts, single GPU, BF16/F32 routers, no static slices)\n");
             }
         }
     }
@@ -13503,7 +13613,7 @@ int main(int argc, char** argv) {
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers());   // (stage 0 gets its taps below, as on one card)
+                if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers(), o.draft_tap_block);   // (stage 0 gets its taps below, as on one card)
                 if (batch_df2 && st > 0) stage_ver(st).set_batch_taps(true);
 #endif
                 if (overlap)
@@ -13618,7 +13728,7 @@ int main(int argc, char** argv) {
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         if (batch_df2) ver.set_batch_taps(true);
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
@@ -13659,12 +13769,14 @@ int main(int argc, char** argv) {
             dland.nt.assign((size_t) n_stages, 0);
             dland.slot0.assign((size_t) n_stages, 0);
             dland.reached.assign((size_t) n_stages, 0);
+            const auto tap_style = o.draft_tap_block ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
             for (int k = 0; k < n_stages; ++k) {
                 const int64_t lb = k == 0 ? 0 : split_at[(size_t) k - 1], le = k + 1 < n_stages ? split_at[(size_t) k] : nl;
                 for (int l : df2.tap_layers()) {
-                    if (l < 0 || l >= nl - 1) continue;
-                    if (l < lb) ++dland.slot0[(size_t) k];
-                    else if (l < le) ++dland.nt[(size_t) k];
+                    if (!strata::core::tap_plan::requested_ok(l, (int) nl)) continue;
+                    const int tl = strata::core::tap_plan::layer_of(l, tap_style);
+                    if (tl < lb) ++dland.slot0[(size_t) k];
+                    else if (tl < le) ++dland.nt[(size_t) k];
                 }
             }
             const strata::core::OnDevice on_d(df2.device());
@@ -13680,7 +13792,7 @@ int main(int argc, char** argv) {
                 if (dland.nt[(size_t) k] == 0) continue;
                 const strata::core::OnDevice on_s(k == 0 ? 0 : stages[(size_t) k - 1]->dev);
                 if (cudaStreamCreateWithFlags(&dland.cs[(size_t) k], cudaStreamNonBlocking) != cudaSuccess) { why = "the prompt tap copy stream"; return false; }
-                if (!df2_stage_prefill(k).reserve_taps(df2.tap_layers(), 2048, g.n_embd, why)) return false;
+                if (!df2_stage_prefill(k).reserve_taps(df2.tap_layers(), 2048, g.n_embd, why, o.draft_tap_block)) return false;
             }
             return true;
         };
@@ -13715,7 +13827,7 @@ int main(int argc, char** argv) {
             dland.first = first;
             dland.flushed = -1;
             for (auto& r : dland.reached) r = -1;
-            for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048);
+            for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048, o.draft_tap_block);
         };
 #endif
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
@@ -13729,7 +13841,7 @@ int main(int argc, char** argv) {
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
             else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
-                     !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not))) {
+                     !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not, o.draft_tap_block))) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
             }
             if (!why_not.empty()) {
@@ -13795,6 +13907,16 @@ int main(int argc, char** argv) {
                                  vram_free_note().c_str());
                     return 1;
                 }
+            }
+        }
+        // STRATA_Q8_INPLACE=1: pack the main Q8_0 output head in-place (+0 MiB VRAM) now that all drafters have
+        // gathered their draft-vocab subsets from its GGUF rows.
+        if (!multi_gpu && !o.prefill_head_alias && native_head.loaded() && !native_head.is_split() &&
+            !native_head.on_host() && native_head.type() == 8 && strata::kernels::native_q8_0_inplace_enabled()) {
+            if (strata::kernels::native_q8_0_sm60_pack_in_place(const_cast<void*>(native_head.weights()),
+                                                                (int) g.n_embd, (int) n_vocab, "output head")) {
+                std::fprintf(stderr, "strata serve: STRATA_Q8_INPLACE=1 packed output head in-place (%.1f MiB, +0.0 MiB VRAM)\n",
+                             (double) native_head.weight_bytes() / 1048576.0);
             }
         }
         // each stage's verifier gets its stage's slot sessions
@@ -20318,7 +20440,7 @@ int main(int argc, char** argv) {
                                          "from a session file, or its log was evicted): it drafts poorly for the first rounds (the answers are the same)\n",
                                  (long long) std::max<int64_t>(df2.last_missing, 1));
                 if (multi_gpu) df2_stage_prompt_taps_begin(std::max<int64_t>(0, n - 2047));
-                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048);
+                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap_block);
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
@@ -20632,7 +20754,7 @@ int main(int argc, char** argv) {
             // STRATA_REFILL_PARTS=1 (gfx1151's table): a lent slot of a GGUF read in place is refilled from the pieces in the mapping.
             // The default assembles the blob in a staging buffer first (a 4 MB copy on this thread), then copies that.
             static const bool refill_parts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
-            auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
+            auto refill_issue = [&](PfPart& p, std::string& e, bool set_resident = true) -> bool {
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
                 if (p.cache != nullptr && p.first_now >= 0 && !p.cache->scrub_loan_boundary(p.first_now, e)) return false;
@@ -20641,7 +20763,7 @@ int main(int argc, char** argv) {
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
                         if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) return false;
-                        host_res[(size_t) i] = slot;
+                        if (set_resident) host_res[(size_t) i] = slot;
                         continue;
                     }
                     const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
@@ -20650,7 +20772,7 @@ int main(int argc, char** argv) {
                                                             : p.cache->fill_slot_queued(slot, b, e, nb)))
                         return false;
                     if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
-                    host_res[(size_t) i] = slot;
+                    if (set_resident) host_res[(size_t) i] = slot;
                 }
                 return true;
             };
@@ -20702,6 +20824,136 @@ int main(int argc, char** argv) {
                                  std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
                     std::fflush(stderr);
                 }
+                return true;
+            };
+            bool refill_deferred = false;
+            bool refill_deferred_hot_pending = false;
+            std::string refill_deferred_err;
+            std::future<std::string> refill_deferred_future;
+            std::future<std::string> refill_hot_future;
+            std::vector<std::pair<int32_t, int32_t>> refill_hot_pairs;
+            cudaStream_t refill_deferred_stream = nullptr;
+            auto refill_deferred_start = [&](std::string& e) -> bool {
+                PfPart& part = pf_parts[0];
+                if (part.cache != nullptr && part.first_now >= 0 &&
+                    !part.cache->scrub_loan_boundary(part.first_now, e)) return false;
+                auto all = part.lent;
+                std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+                static const size_t hot_count = [] {
+                    const char* v = std::getenv("STRATA_REFILL_HOT");
+                    return v && v[0] ? (size_t) std::max(0, std::atoi(v)) : (size_t) 1024;
+                }();
+                const size_t hn = std::min(all.size(), hot_count);
+                std::vector<std::pair<int32_t, int32_t>> hot(all.begin(), all.begin() + (std::ptrdiff_t) hn);
+                std::vector<std::pair<int32_t, int32_t>> rest(all.begin() + (std::ptrdiff_t) hn, all.end());
+                part.lent = rest;
+                strata::core::ExpertCache* const cache = part.cache;
+                const int dev = part.dev;
+                strata::core::ExpertSource* const source = srcp;
+                const int64_t n_expert = g.n_expert;
+                const bool use_parts = refill_parts;
+                const bool blocking = refill_blocking();
+                if (!blocking && cudaStreamCreateWithFlags(&refill_deferred_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    refill_deferred_stream = nullptr;
+                    e = "deferred refill: the copy stream could not be created";
+                    return false;
+                }
+                auto hot_promise = std::make_shared<std::promise<std::string>>();
+                refill_hot_future = hot_promise->get_future();
+                refill_hot_pairs = hot;
+                refill_deferred_hot_pending = !hot.empty();
+                refill_deferred_future = std::async(std::launch::async, [=]() -> std::string {
+                    strata::platform::name_this_thread("strata-refill");
+                    strata::aux_cpus::pin_current_thread();
+                    const strata::core::OnDevice on(dev);
+                    auto queue_pairs = [&](const std::vector<std::pair<int32_t, int32_t>>& pairs, std::string& err) -> bool {
+                        for (const auto& [i, slot] : pairs) {
+                            strata::core::BlobPart pieces[3];
+                            const int np = use_parts ? source->blob_parts(i / n_expert, i % n_expert, pieces) : 0;
+                            if (np > 0) {
+                                if (!cache->fill_slot_queued_parts(slot, pieces, np, err, (void*) refill_deferred_stream)) return false;
+                                continue;
+                            }
+                            const uint8_t* b = source->blob_stable(i / n_expert, i % n_expert);
+                            const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / n_expert);
+                            if (b == nullptr) { err = "a lent expert's blob is missing"; return false; }
+                            if (!(blocking ? cache->fill_slot_blocking(slot, b, err, nb)
+                                           : cache->fill_slot_queued(slot, b, err, nb, (void*) refill_deferred_stream))) return false;
+                            if (!blocking) source->note_async_read(b, nullptr);
+                        }
+                        return true;
+                    };
+                    std::string err;
+                    if (!queue_pairs(hot, err)) { hot_promise->set_value(err); return err; }
+                    if (!blocking && !cache->sync_queued(err, (void*) refill_deferred_stream)) { hot_promise->set_value(err); return err; }
+                    hot_promise->set_value(std::string());
+                    if (!queue_pairs(rest, err)) return err;
+                    if (!blocking && !cache->sync_queued(err, (void*) refill_deferred_stream)) return err;
+                    return std::string();
+                });
+                refill_deferred = true;
+                return true;
+            };
+            auto refill_deferred_tick = [&](bool wait) -> bool {
+                if (refill_deferred_hot_pending) {
+                    if (!wait && refill_hot_future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+                        return true;
+                    std::string herr = refill_hot_future.get();
+                    if (!herr.empty()) {
+                        refill_deferred_err = herr;
+                        refill_deferred_hot_pending = false;
+                        refill_hot_pairs.clear();
+                        refill_deferred = false;
+                        if (refill_deferred_stream != nullptr) {
+                            (void) cudaStreamDestroy(refill_deferred_stream);
+                            refill_deferred_stream = nullptr;
+                        }
+                        return false;
+                    }
+                    (void) cudaStreamSynchronize((cudaStream_t) main_cs);
+                    for (const auto& [i, slot] : refill_hot_pairs)
+                        if (host_res[(size_t) i] == strata::core::kNotResident) host_res[(size_t) i] = slot;
+                    refill_hot_pairs.clear();
+                    refill_deferred_hot_pending = false;
+                    if (res_upload() != cudaSuccess) {
+                        refill_deferred_err = "uploading the refilled residency table failed";
+                        refill_deferred = false;
+                        if (refill_deferred_stream != nullptr) {
+                            (void) cudaStreamDestroy(refill_deferred_stream);
+                            refill_deferred_stream = nullptr;
+                        }
+                        return false;
+                    }
+                    if (!wait) return true;
+                }
+                if (!refill_deferred) return true;
+                if (!wait && refill_deferred_future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+                    return true;
+                std::string ferr = refill_deferred_future.get();
+                if (refill_deferred_stream != nullptr) {
+                    (void) cudaStreamDestroy(refill_deferred_stream);
+                    refill_deferred_stream = nullptr;
+                }
+                if (!ferr.empty()) {
+                    refill_deferred_err = ferr;
+                    refill_deferred = false;
+                    return false;
+                }
+                (void) cudaDeviceSynchronize();
+                for (PfPart& p : pf_parts) {
+                    if (p.lent.empty()) continue;
+                    for (const auto& [i, slot] : p.lent)
+                        if (host_res[(size_t) i] == strata::core::kNotResident) host_res[(size_t) i] = slot;
+                    p.lent.clear();
+                    p.lent_chunk = 0;
+                }
+                if (res_upload() != cudaSuccess) {
+                    refill_deferred_err = "uploading the refilled residency table failed";
+                    refill_deferred = false;
+                    return false;
+                }
+                refill_deferred = false;
                 return true;
             };
             // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
@@ -21560,7 +21812,9 @@ int main(int argc, char** argv) {
             }
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
-            if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+            if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1 / STRATA_MTP_PENALTY=1
+            if (use_mtp && mtp.prob() && !req_min_p_set && strata::core::spec_prob_min_p() >= 0.0f)
+                req_spec_min_p = (double) strata::core::spec_prob_min_p();
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
@@ -21689,7 +21943,15 @@ int main(int argc, char** argv) {
                 if (to <= at) continue;
                 err.clear();
                 const bool win = windows_ok(at, to);
-                if (win && !refill(err)) {
+                const bool defer_here = win && to == n - 1 && refill_defer_env() && !cancelled && !multi_gpu &&
+                                        pf_parts.size() == 1 && pf_parts[0].dev <= 0 && o.batch <= 1 &&
+                                        o.pipeline_windows <= 0 && !pf_parts[0].lent.empty();
+                if (defer_here) {
+                    if (!refill_deferred_start(err)) {
+                        std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                } else if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
@@ -21759,9 +22021,19 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
-            if (!refill(err)) {
-                std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
-                return 1;
+            if (!refill_deferred) {
+                const bool defer_final_refill = refill_defer_env() && !cancelled && !multi_gpu && pf_parts.size() == 1 &&
+                                                !pf_parts[0].lent.empty() && pf_parts[0].dev <= 0 && o.batch <= 1 &&
+                                                o.pipeline_windows <= 0;
+                if (defer_final_refill) {
+                    if (!refill_deferred_start(err)) {
+                        std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                } else if (!refill(err)) {
+                    std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    return 1;
+                }
             }
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
             if (head_restore() != 0) return 1;
@@ -22800,6 +23072,10 @@ int main(int argc, char** argv) {
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
+                if (refill_deferred && !refill_deferred_tick(false)) {
+                    std::printf("ERR refilling a lent slot failed: %s\n", refill_deferred_err.c_str());
+                    return 1;
+                }
                 int T = 1;
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
@@ -22811,16 +23087,18 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (df2_deferred) {   // the draft skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps and rows)
                     df2_deferred = false;
+                    const float* tp_dfr = df2_win_taps(dfr_n, err);
+                    if (tp_dfr == nullptr) { std::printf("ERR %s\n", err.c_str()); return 1; }
                     const int kd = sfx.propose(S_look - 1, sbuf.data());
                     const int md = sfx.last_match();
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pk.lookup) {
                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
-                        if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.context(tp_dfr, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                     } else {
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.draft(tp_dfr, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
                 }
@@ -23196,7 +23474,7 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                if (!drive.d.usage.empty() && !ajob && pending.empty() && !refill_deferred && !refill_deferred_hot_pending && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
@@ -23263,7 +23541,7 @@ int main(int argc, char** argv) {
                 const Clock::time_point tw2 = Clock::now();
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
-                if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < cap_now())
+                if (use_mtp && hist_n > 0 && mtp.needs_draft_history() && !eos && produced_n < cap_now())
                     mtp.set_draft_history(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), outv[(size_t) a]);
                 generation = {};   // a skipped or failed production must not expose an older q view
 #if defined(STRATA_HAVE_DFLASH2)
@@ -23356,6 +23634,10 @@ int main(int argc, char** argv) {
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
                 p += a + 1;
+            }
+            if (refill_deferred && !refill_deferred_tick(true)) {
+                std::printf("ERR refilling a lent slot failed: %s\n", refill_deferred_err.c_str());
+                return 1;
             }
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
@@ -24288,7 +24570,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap_block);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
         }
 #endif
@@ -24635,7 +24917,7 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
@@ -24677,6 +24959,14 @@ int main(int argc, char** argv) {
         if (df2_solo && !use_df2) {   // --draft-fallback none: the reason is printed above; there is no MTP to draft instead
             std::fprintf(stderr, "strata generate: --draft-fallback none: DFlash2 did not start and no MTP is loaded, so the run ends here\n");
             return 1;
+        }
+        if (!o.prefill_head_alias && native_head.loaded() && !native_head.is_split() &&
+            !native_head.on_host() && native_head.type() == 8 && strata::kernels::native_q8_0_inplace_enabled()) {
+            if (strata::kernels::native_q8_0_sm60_pack_in_place(const_cast<void*>(native_head.weights()),
+                                                                (int) g.n_embd, (int) n_vocab, "output head")) {
+                std::fprintf(stderr, "strata generate: STRATA_Q8_INPLACE=1 packed output head in-place (%.1f MiB, +0.0 MiB VRAM)\n",
+                             (double) native_head.weight_bytes() / 1048576.0);
+            }
         }
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         mem_mark("the verifier and the drafter's binding");

@@ -241,6 +241,7 @@ MtpDrafter::~MtpDrafter() {
     if (side_) cudaStreamDestroy(side_);
     if (sh_fork_) cudaEventDestroy(sh_fork_);
     if (sh_join_) cudaEventDestroy(sh_join_);
+    if (owns_weights_ && hc_q8_slab_) cudaFree(hc_q8_slab_);
     if (owns_weights_ && dense_) {
         for (const auto& t : tensors_)   // the STRATA_MTP_Q8_SM60 registrations first (a no-op for the rest)
             if (t.kind == "q8_0") strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
@@ -368,6 +369,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             return false;
         }
         dense_ = shared->dense_;
+        hc_attn_down_q8_ = shared->hc_attn_down_q8_;
+        hc_attn_up_q8_   = shared->hc_attn_up_q8_;
+        hc_mlp_down_q8_  = shared->hc_mlp_down_q8_;
+        hc_mlp_up_q8_    = shared->hc_mlp_up_q8_;
+        hc_mix_down_q8_  = shared->hc_mix_down_q8_;
+        hc_mix_up_q8_    = shared->hc_mix_up_q8_;
         experts_ = shared->experts_;
         native_experts_ = shared->native_experts_;
         expert_layout_ = shared->expert_layout_;
@@ -406,6 +413,105 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
+        const char* hc_q8_env = std::getenv("STRATA_HC_Q8");
+        const char* mtp_hc_env = std::getenv("STRATA_MTP_HC_Q8");
+        if (hc_q8_env && hc_q8_env[0] == '1' && !(mtp_hc_env && mtp_hc_env[0] == '0')) {
+            const char* gr_env = std::getenv("STRATA_GR_Q8_SM60");
+            const int gr_mode = gr_env ? std::atoi(gr_env) : 0;
+            const bool pack_planes = (gr_mode == 12 || gr_mode == 13);
+            const char* names[6] = {
+                "attn_hyper_connection.input_mix_weight_down.weight",
+                "attn_hyper_connection.input_mix_weight_up.weight",
+                "mlp_hyper_connection.input_mix_weight_down.weight",
+                "mlp_hyper_connection.input_mix_weight_up.weight",
+                "hyper_connection_mixer.input_mix_weight_down.weight",
+                "hyper_connection_mixer.input_mix_weight_up.weight",
+            };
+            const void** ptrs[6] = {
+                &hc_attn_down_q8_, &hc_attn_up_q8_,
+                &hc_mlp_down_q8_,  &hc_mlp_up_q8_,
+                &hc_mix_down_q8_,  &hc_mix_up_q8_,
+            };
+            uint64_t offs[6] = {}, bsz[6] = {}, slab_bytes = 0;
+            const Tensor* ts[6] = {};
+            bool ok_hc = true;
+            for (int k = 0; k < 6; ++k) {
+                for (const auto& t : tensors_) if (t.name == names[k]) { ts[k] = &t; break; }
+                if (!ts[k] || ts[k]->kind != "bf16" || ts[k]->cols % 32 != 0 || ts[k]->bytes != (uint64_t)(ts[k]->rows * ts[k]->cols * 2)) {
+                    ok_hc = false;
+                    break;
+                }
+                bsz[k] = (uint64_t)(ts[k]->rows * ts[k]->cols) / 32 * 34;
+                offs[k] = slab_bytes;
+                slab_bytes = (slab_bytes + bsz[k] + 255ull) & ~255ull;
+            }
+            if (ok_hc && slab_bytes > 0) {
+                if (cudaMalloc((void**) &hc_q8_slab_, slab_bytes) == cudaSuccess) {
+                    std::vector<uint8_t> host_slab(slab_bytes, 0);
+                    for (int k = 0; k < 6; ++k) {
+                        const int64_t n = ts[k]->rows * ts[k]->cols;
+                        const uint64_t nb = (uint64_t) n / 32;
+                        const uint16_t* src = reinterpret_cast<const uint16_t*>(blob.data() + ts[k]->off);
+                        std::vector<uint8_t> q8((size_t) bsz[k]);
+                        for (uint64_t b = 0; b < nb; ++b) {
+                            float fb[32], amax = 0.0f;
+                            for (int j = 0; j < 32; ++j) {
+                                const uint32_t u = uint32_t(src[b * 32 + j]) << 16;
+                                std::memcpy(&fb[j], &u, 4);
+                                const float a = std::fabs(fb[j]);
+                                if (a > amax) amax = a;
+                            }
+                            const float d = amax / 127.0f;
+                            const float id = d > 0.0f ? 1.0f / d : 0.0f;
+                            uint32_t fb_d = 0;
+                            std::memcpy(&fb_d, &d, 4);
+                            const uint32_t sign = (fb_d >> 16) & 0x8000u;
+                            const int32_t exp = int32_t((fb_d >> 23) & 0xFFu) - 127 + 15;
+                            uint32_t mant = fb_d & 0x7FFFFFu;
+                            uint16_t dh = 0;
+                            if (exp <= 0) {
+                                if (exp >= -10) {
+                                    mant |= 0x800000u;
+                                    const uint32_t r = (mant + (1u << (13 - exp))) >> (14 - exp);
+                                    dh = uint16_t(sign | r);
+                                } else {
+                                    dh = uint16_t(sign);
+                                }
+                            } else if (exp >= 31) {
+                                dh = uint16_t(sign | 0x7C00u);
+                            } else {
+                                dh = uint16_t(sign | (uint32_t(exp) << 10) | ((mant + 0x1000u) >> 13));
+                            }
+                            uint8_t* qb = q8.data() + b * 34;
+                            std::memcpy(qb, &dh, 2);
+                            for (int j = 0; j < 32; ++j) {
+                                int q = (int) std::lround(fb[j] * id);
+                                if (q > 127) q = 127;
+                                if (q < -127) q = -127;
+                                qb[2 + j] = (uint8_t)(int8_t) q;
+                            }
+                        }
+                        if (pack_planes) {
+                            uint8_t* dst = host_slab.data() + offs[k];
+                            uint8_t* qs = dst;
+                            uint8_t* ds = dst + nb * 32;
+                            for (uint64_t b = 0; b < nb; ++b) {
+                                const uint8_t* s = q8.data() + b * 34;
+                                ds[2 * b + 0] = s[0];
+                                ds[2 * b + 1] = s[1];
+                                std::memcpy(qs + b * 32, s + 2, 32);
+                            }
+                        } else {
+                            std::memcpy(host_slab.data() + offs[k], q8.data(), (size_t) bsz[k]);
+                        }
+                        *ptrs[k] = hc_q8_slab_ + offs[k];
+                    }
+                    cudaMemcpy(hc_q8_slab_, host_slab.data(), slab_bytes, cudaMemcpyHostToDevice);
+                    vram_ += slab_bytes;
+                    std::fprintf(stderr, "strata mtp: HC_Q8 packed 6 projections (%.1f MiB)\n", slab_bytes / 1048576.0);
+                }
+            }
+        }
     }
     // ---- the 512 routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF)
     if (shared == nullptr) {
@@ -610,13 +716,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
         cudaMemcpy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
     }
-    // --pipeline-windows 2 (the forcing graphs): the chain shares its card with stage 1's windows and the next launch
-    // on stage 0 waits for it, so its stream gets the highest priority there (STRATA_MTP_PRIORITY=0: the default)
+    // --pipeline-windows 2 or single-stream drafting: give MTP stream(s) highest CUDA priority (STRATA_MTP_PRIORITY=0 disables)
     bool prio = false;
+    int prio_hi = 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // (HIP, Metal: the default priority)
     static const bool hi_prio = [] { const char* v = std::getenv("STRATA_MTP_PRIORITY"); return v == nullptr || std::atoi(v) != 0; }();
-    int prio_lo = 0, prio_hi = 0;
-    if (force_on_ && hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess)
+    int prio_lo = 0;
+    if (hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess)
         prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
     cudaGetLastError();
 #endif
@@ -645,7 +751,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 #endif
     if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
 #if !defined(STRATA_USE_HIP)
-    if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
+    bool side_ok = prio && cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
+    if (!side_ok) {
+        (void) cudaGetLastError();
+        side_ok = cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) == cudaSuccess;
+    }
+    if (!side_ok ||
         cudaEventCreateWithFlags(&sh_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&sh_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "mtp: streams";
@@ -779,9 +890,9 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;
         }
     }
-    // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
+    // coupled / penalty-aware drafting: an upper bound - the id -> subset map, the penalty ring,
     // the split scratch (64 lists of 64 entries at most) and the parameters
-    if (coupled_draft_env() && cparams_ == nullptr)
+    if ((coupled_draft_env() || mtp_penalty_env()) && cparams_ == nullptr)
         bytes += (uint64_t) n_vocab * 4 + (uint64_t) (kCoupledHistCap + max_t_) * 4 + 64ull * 64ull * 8ull + 4096;
     return bytes;
 }
@@ -846,21 +957,39 @@ bool MtpDrafter::setup_coupled(std::string& err) {
                      spec_gate_pick()
                          ? "pick gate: masked mu offers, min(1, p/mu) acceptance and (p-mu)+ rejection/NULL residuals"
                          : "top gate (compatibility): q offers, min(1, p/q) acceptance and (p-q)+ rejection residuals");
-    else
+    else if (coupled_draft_state())
         std::fprintf(stderr, "strata mtp: coupled draft sampling on (STRATA_SPEC_COUPLED): sampled requests draft with the "
                              "target's chain and Philox draw over %lld tokens\n", (long long) nv);
+    if (mtp_penalty_env())
+        std::fprintf(stderr, "strata mtp: penalty-aware argmax drafting on (STRATA_MTP_PENALTY): non-coupled penalized "
+                             "requests apply sampling penalties over %lld draft tokens before argmax\n", (long long) nv);
     return true;
 }
 
 void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
-    coupled_active_ = coupled_ok_ && !sp.greedy && sp.temperature > 0.0f && sp.temperature >= spec_min_temp();
-    if (!coupled_active_) return;
-    *h_cparams_ = sp;   // read by the next round graph (after the previous one has synced)
-    std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
+    coupled_active_ = coupled_ok_ && coupled_draft_env() && !sp.greedy && sp.temperature > 0.0f && sp.temperature >= spec_min_temp();
+    const bool has_pen = sp.penalty_last_n > 0 &&
+                         (sp.penalty_present != 0.0f || sp.penalty_freq != 0.0f || sp.penalty_repeat != 1.0f);
+    penalty_active_ = coupled_ok_ && mtp_penalty_env() && !coupled_active_ && has_pen;
+    if (h_cparams_ == nullptr) return;
+    if (coupled_active_ || penalty_active_) {
+        *h_cparams_ = sp;   // read by the next round graph (after the previous one has synced)
+        if (penalty_active_) {
+            static const float pen_t = [] {
+                const char* e = std::getenv("STRATA_MTP_PENALTY_TEMP");
+                return (e != nullptr && *e != '\0') ? (float) std::atof(e) : 0.0f;
+            }();
+            h_cparams_->temperature = pen_t > 0.0f ? pen_t : 0.0f;   // 0 -> row_top_prob_split uses raw T=1.0
+        }
+        std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
+    } else {
+        h_cparams_->penalty_last_n = 0;   // greedy / unpenalized: argmax graph's stage & penalize are fast no-ops
+        h_cparams_->temperature = 0.0f;   // keep row_top_prob_split at raw T=1.0
+    }
 }
 
 void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next) {
-    if (!coupled_active_) return;
+    if (!needs_draft_history()) return;
     const int h = coupled_hist_len(h_cparams_->penalty_last_n, kCoupledHistCap);
     coupled_hist_base(tail, n_tail, next, h, h_chist_ + (kCoupledHistCap - h));
 }
@@ -995,12 +1124,14 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             }
             // STRATA_MTP_Q8_SM60=1: the subset on the Pascal GEMV like the main head, but packed in place - nothing but
             // record_rest's native_mmvq reads it (the prompt path never does), and a copy would cost its size again
-            if (dhead_type_ == GGML_Q8_0 && owns_draft_head_ && mtp_q8_sm60() && row_bytes == g_->n_embd / 32 * 34 &&
+            if (dhead_type_ == GGML_Q8_0 && owns_draft_head_ &&
+                (mtp_q8_sm60() || strata::kernels::native_q8_0_inplace_enabled()) &&
+                row_bytes == g_->n_embd / 32 * 34 &&
                 strata::kernels::native_q8_0_sm60_pack_in_place(dhead_, (int) g_->n_embd, (int) n_dvocab_,
                                                                 "MTP draft head"))
 {
                 dhead_plain_ = false;
-                std::fprintf(stderr, "strata mtp: the draft head on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1)\n");
+                std::fprintf(stderr, "strata mtp: the draft head on the Pascal Q8_0 GEMV (in-place, +0.0 MiB VRAM)\n");
             }
         }
     }
@@ -1011,7 +1142,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                              "(rt/draft_vocab.bin or --mtp-draft-vocab FILE is absent or empty, or STRATA_MTP_FULL_HEAD=1 excludes it); "
                              "drafting runs over the full head. Install a subset (tools/draft_vocab.py) to use it\n");
     }
-    if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
+    if ((coupled_draft_env() || mtp_penalty_env()) && cparams_ == nullptr && !setup_coupled(err)) return false;
     return true;
 }
 
@@ -1157,6 +1288,15 @@ bool mtp_qfuse_hc_on() {
 #endif
 }
 
+bool mtp_fuse_head_gr_on() {
+    static const bool on = [] {
+        if (const char* v = std::getenv("STRATA_MTP_FUSE_HEAD_GR")) return std::atoi(v) != 0;
+        if (const char* v = std::getenv("STRATA_FUSE_HEAD_GR")) return std::atoi(v) != 0;
+        return true;   // sm_60-safe after Phase 1 F2I.F16 fix; opt-out via STRATA_MTP_FUSE_HEAD_GR=0
+    }();
+    return on;
+}
+
 bool mtp_head_mix_multi_on() {
 #if defined(STRATA_USE_HIP)
     static const bool on = [] {
@@ -1235,6 +1375,8 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                 fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
                 fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                fa[t].q8_down = static_cast<const uint8_t*>(hc_attn_down_q8_);
+                fa[t].q8_up = static_cast<const uint8_t*>(hc_attn_up_q8_);
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
@@ -1245,8 +1387,11 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         g_mp.stamp(3, cs);
         // ---- attention: K/V into the layer's own cache
         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        if (!(T >= 2 && wt_k_proj == wt_v_proj &&
+              native_mmvq_pair(wt_k_proj, wp_k_proj, wp_v_proj, xq_, kcur_, vcur_, (int) N, (int) (NKV * HD), T, cs))) {
+            native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+            native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        }
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
         // (every row is independent; the rope keeps its per-token positions). STRATA_NO_BATCH_KV_STEP=1 appends per token.
         static const bool no_batch_kv = [] {
@@ -1364,6 +1509,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
                 fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
+                fa[t].q8_down = static_cast<const uint8_t*>(hc_mlp_down_q8_);
+                fa[t].q8_up = static_cast<const uint8_t*>(hc_mlp_up_q8_);
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
@@ -1382,10 +1529,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (q8_mlp && T == 1) nsw.x_q8_1 = xq_;
         const SForm none{};
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
-        static const bool fuse_head_gr = [] {
-            const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
+        const bool fuse_head_gr = mtp_fuse_head_gr_on() && strata::kernels::fused_gr_supported(g_->n_embd, g_->hc, g_->hc_lr);
         const bool head_mix_multi_on = mtp_head_mix_multi_on();
         // the shared expert only reads mixed_ / xq_ and writes shared_: a branch beside the router and the routed
         // experts, joined before the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
@@ -1419,13 +1563,14 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
         // one top-10 over all rows - each row bitwise the single-token call) and combines in one
-        if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
+        if (T > 1 && native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K)) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
-            native_router_top10_multi(logits_, ids_, w_, T, cs);
+            native_router_topk(logits_, ids_, w_, (int) g.n_expert, (int) K, T, cs);
         } else {
         for (int t = 0; t < T; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            if (native_router_enabled() && g.n_expert == 512 && K == 10) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+            if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K))
+                native_router_topk(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, 1, cs);
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         }
@@ -1486,6 +1631,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                fa[t].q8_down = static_cast<const uint8_t*>(hc_mix_down_q8_);
+                fa[t].q8_up = static_cast<const uint8_t*>(hc_mix_up_q8_);
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N;
@@ -1500,6 +1647,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                fa[t].q8_down = static_cast<const uint8_t*>(hc_mix_down_q8_);
+                fa[t].q8_up = static_cast<const uint8_t*>(hc_mix_up_q8_);
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
@@ -1530,18 +1679,39 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
             return true;
         }
-        if (argmax_rows_wanted()) {
-            argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
-        } else {
-            SamplerParams sp;
-            sp.greedy = true;
-            sp.temperature = 0.0f;
-            sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
+        if (T == 1 && mtp_penalty_env() && coupled_ok_ && !force_on_) {
+            coupled_draft_penalize(head_logits_, (int) nv, sub ? dinv_ : nullptr, (int) n_vocab_,
+                                   cparams_, cring_, kCoupledHistCap, coupled_j_, cs);
         }
-        if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
-        else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
-        if (sub) map_ids(out_ids_, dvocab_, T, cs);
-        g_mp.stamp(15, cs);
+        const float* temp_ptr = (T == 1 && mtp_penalty_env() && coupled_ok_ && !force_on_)
+                                    ? &cparams_->temperature : nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        static const bool fuse_pick_env = [] {
+            const char* v = std::getenv("STRATA_MTP_FUSE_PICK");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (T == 1 && select_j_ >= 0 && temp_ptr == nullptr && fuse_pick_env && arg_scratch_ != nullptr) {
+            mtp_greedy_select_prob(head_logits_, (int) nv, sub ? dvocab_ : nullptr,
+                                   R_, HC * N, row_ + 1, Rin_, out_ids_, probs_,
+                                   tok_, m_out_, select_j_, m_prob_, arg_scratch_, cs);
+            fused_select_done_ = true;
+            g_mp.stamp(15, cs);
+        } else
+#endif
+        {
+            if (argmax_rows_wanted()) {
+                argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
+            } else {
+                SamplerParams sp;
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
+            }
+            if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs, temp_ptr);
+            else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
+            if (sub) map_ids(out_ids_, dvocab_, T, cs);
+            g_mp.stamp(15, cs);
+        }
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
         return false;
@@ -1601,8 +1771,9 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     g_mp.base = 0;
     bool ok = true;
-    // coupled: the request's chain and the penalty history's base, for this round's drafts
-    if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
+    // coupled or penalty-aware argmax: the request's chain and the penalty history's base, for this round's drafts
+    const bool pen_arg = !coupled && mtp_penalty_env() && coupled_ok_ && !force_on_;
+    if (coupled || pen_arg) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
     // the catch-up: the layer's front for the window's T cells (their K/V), then its rest for row a only, on row
     // a's intermediates copied to row 0, at the cell the host staged in step row 2*max_t - 1; the draft chain is
     // one graph per step (`capture_step`) so the host can stop it when a draft is unlikely
@@ -1621,10 +1792,15 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;
+        select_j_ = (coupled || pen_arg) ? -1 : 0;
+        fused_select_done_ = false;
         ok = record_rest(ra, cs_, err);
         coupled_rec_ = false;
+        select_j_ = -1;
     }
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
+    if (ok && !fused_select_done_) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_,
+                       pen_arg ? (cring_ + kCoupledHistCap) : nullptr);
+    fused_select_done_ = false;
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
@@ -1639,6 +1815,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     const int row = max_t_ + j - 1;
+    const bool pen_arg = !coupled && mtp_penalty_env() && coupled_ok_ && !force_on_;
     g_mp.init();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
@@ -1646,10 +1823,15 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     copy_from_mapped_multi(in, 2, cs_);
     coupled_rec_ = coupled;
     coupled_j_ = j;
+    select_j_ = (coupled || pen_arg) ? -1 : j;
+    fused_select_done_ = false;
     g_mp.base = j < kMpGraphs ? j : -1;
     bool ok = record_forward(1, row, cs_, err);
     coupled_rec_ = false;
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+    select_j_ = -1;
+    if (ok && !fused_select_done_) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_,
+                       pen_arg ? (cring_ + kCoupledHistCap + j) : nullptr);
+    fused_select_done_ = false;
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
@@ -2393,6 +2575,8 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
                 fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
                 fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                fa[t].q8_down = static_cast<const uint8_t*>(hc_attn_down_q8_);
+                fa[t].q8_up = static_cast<const uint8_t*>(hc_attn_up_q8_);
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
@@ -2401,8 +2585,11 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
         }
         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        if (!(T >= 2 && wt_k_proj == wt_v_proj &&
+              native_mmvq_pair(wt_k_proj, wp_k_proj, wp_v_proj, xq_, kcur_, vcur_, (int) N, (int) (NKV * HD), T, cs))) {
+            native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+            native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        }
         const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
         if (T == 1 && fuse_nr) {
             native_qsa_rms_norm_rope(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) NKV, (int) HD,
@@ -2514,6 +2701,8 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
                 fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
+                fa[t].q8_down = static_cast<const uint8_t*>(hc_mlp_down_q8_);
+                fa[t].q8_up = static_cast<const uint8_t*>(hc_mlp_up_q8_);
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
@@ -2529,10 +2718,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         nsw.down_data = wq("mlp.shared_expert.down_proj.weight", nsw.down_type);
         nsw.q8_1 = xq_;
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
-        static const bool fuse_head_gr = [] {
-            const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
+        const bool fuse_head_gr = mtp_fuse_head_gr_on() && strata::kernels::fused_gr_supported(g_->n_embd, g_->hc, g_->hc_lr);
         const bool head_mix_multi_on = mtp_head_mix_multi_on();
         static const bool branch_on = [] {
 #if defined(STRATA_USE_HIP)
@@ -2564,14 +2750,14 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 return false;
             }
         }
-        if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
+        if (T > 1 && native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K)) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
-            native_router_top10_multi(logits_, ids_, w_, T, cs);
+            native_router_topk(logits_, ids_, w_, (int) g.n_expert, (int) K, T, cs);
         } else {
             for (int t = 0; t < T; ++t) {
                 bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-                if (native_router_enabled() && g.n_expert == 512 && K == 10)
-                    native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+                if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) K))
+                    native_router_topk(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, 1, cs);
                 else
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
@@ -2622,6 +2808,8 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                fa[t].q8_down = static_cast<const uint8_t*>(hc_mix_down_q8_);
+                fa[t].q8_up = static_cast<const uint8_t*>(hc_mix_up_q8_);
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = bm_dummy_inj_ + t * HC; fa[t].mixed = sample_ + t * N;
@@ -2635,6 +2823,8 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                fa[t].q8_down = static_cast<const uint8_t*>(hc_mix_down_q8_);
+                fa[t].q8_up = static_cast<const uint8_t*>(hc_mix_up_q8_);
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }

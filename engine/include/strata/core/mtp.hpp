@@ -189,6 +189,8 @@ public:
     SessionState* ple_session() const { return ple_ss_ ? ple_ss_ : ss_; }
     std::function<bool(int, float)> chain_rule_;
     bool coupled() const { return coupled_active_; }
+    /// True when the drafter consumes per-round penalty history (either coupled/probabilistic mode or STRATA_MTP_PENALTY).
+    bool needs_draft_history() const { return coupled_active_ || penalty_active_; }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): this request's drafts are SAMPLED from
     /// q and each draft j's distribution is in spec_q() + j * kSpecQStride (ids, -1 terminated; then float bits),
     /// valid on the host once draft() has returned.  False for greedy requests and where the mode is off.
@@ -296,9 +298,11 @@ private:
     bool setup_coupled(std::string& err);
     cudaGraphExec_t round_exec_c_[9] = {};
     cudaGraphExec_t step_exec_c_[9] = {};
-    bool coupled_ok_ = false, coupled_active_ = false;
+    bool coupled_ok_ = false, coupled_active_ = false, penalty_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
+    int select_j_ = -1;
+    bool fused_select_done_ = false;
     strata::kernels::SamplerParams *h_cparams_ = nullptr, *m_cparams_ = nullptr, *cparams_ = nullptr;
     int32_t *h_chist_ = nullptr, *m_chist_ = nullptr, *cring_ = nullptr, *dinv_ = nullptr;
     int32_t *h_q_ = nullptr, *m_q_ = nullptr;   ///< STRATA_SPEC_PROB: the drafts' q lists (mapped, max_t_ rows)
@@ -355,6 +359,13 @@ private:
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
+    uint8_t* hc_q8_slab_ = nullptr;
+    const void* hc_attn_down_q8_ = nullptr;
+    const void* hc_attn_up_q8_ = nullptr;
+    const void* hc_mlp_down_q8_ = nullptr;
+    const void* hc_mlp_up_q8_ = nullptr;
+    const void* hc_mix_down_q8_ = nullptr;
+    const void* hc_mix_up_q8_ = nullptr;
     uint8_t* experts_ = nullptr;
     bool native_experts_ = false;
     strata::kernels::NativeExpertLayout expert_layout_{};

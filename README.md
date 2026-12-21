@@ -25,6 +25,11 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+> **Community P100 report — Qwen4-35B-A3B on ONE Tesla P100-PCIE-16GB (16 GB, sm_60):**
+> **1,669–1,682 tok/s prefill** on a cold ~30k-token prompt, **~90–138 tok/s decode** (220–300 tok/s spikes on high draft acceptance),
+> and the **full 1M context window intact** (`--max-context 1048576`; a 1,019,270-token request was served).
+> This is one P100 card only — no tensor cores, no DP4A, 62 GiB RAM. See [config, build, numbers and caveats](P100-QWEN4-1M.md).
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
@@ -166,6 +171,7 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 | **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
 | **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
 | **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+| **NVIDIA Tesla P100 16 GB · ONE card (sm_60, community patchset)** | [Qwen4-35B-A3B at 1M context: 1,669–1,682 tok/s prefill, ~90–138 tok/s decode](P100-QWEN4-1M.md) |
 
 <a id="using-it"></a>
 
