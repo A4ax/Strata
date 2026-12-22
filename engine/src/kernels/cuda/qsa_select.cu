@@ -703,7 +703,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
 // - Half the shared memory (16.9 KB vs 33.8 KB), half the LDS.128 loads, 2x native GP100 HFMA2 throughput (18.7 TFLOPS),
 // - 32-dim FP32 flush preserves score precision (0 FP16 overflow).
 template <int QT, int NB>
-__global__ void __launch_bounds__(256, 1) block_scores_simt2_hfma2_kernel(const float* __restrict__ pooled,
+__global__ void __launch_bounds__(256, (NB == 64 ? 2 : 1)) block_scores_simt2_hfma2_kernel(const float* __restrict__ pooled,
                                                                           const float* __restrict__ q_idx,
                                                                           const int32_t* __restrict__ steps, int64_t nq,
                                                                           int64_t max_blocks, int64_t reach,
@@ -2849,7 +2849,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __re
     }
     if (P == 4 || b0 >= nb) return;
     constexpr int shift = 24 - 8 * (P < 4 ? P : 0);
-    const uint32_t hi_mask = P == 0 ? 0u : (0xffffffffu << (shift + 8));
+    const uint32_t hi_mask = P == 0 ? 0u : (P == 1 ? 0xff000000u : (P == 2 ? 0xffff0000u : (P == 3 ? 0xffffff00u : 0xffffffffu)));
     for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
     __syncwarp();
     const float* sc = scores + (int64_t) q * max_blocks;
@@ -3295,6 +3295,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 #endif
     const int64_t reach = counted && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t fit = (int64_t) TK_T * (counted ? TK_PER_MAX : TK_PER);
+    const int64_t per_sel = (reach + TK_T - 1) / TK_T;
 #if defined(__HIPCC__)
     // gfx1201: below ~28K cells (7,168 blocks) the 1,024-thread kernel's fixed cost loses to the ref.  STRATA_TOPK_REG_MIN_BLOCKS
     // moves the line (0: the register kernel always); gfx1151's table sets 4096, the crossover with the cooperative scan
@@ -3334,11 +3335,20 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         } else
 #endif
         block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-    } else
-    if (reach <= (int64_t) TK_T * TK_PER)
-        block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-    else
+    } else if (reach > (int64_t) TK_T * TK_PER) {
         block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    } else if (per_sel <= 4)
+        block_topk_reg_kernel<4><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    else if (per_sel <= 8)
+        block_topk_reg_kernel<8><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    else if (per_sel <= 12)
+        block_topk_reg_kernel<12><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    else if (per_sel <= 20)
+        block_topk_reg_kernel<20><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    else if (per_sel <= 28)
+        block_topk_reg_kernel<28><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    else
+        block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }

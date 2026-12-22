@@ -785,7 +785,7 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
         L = fmaf(part_l[slot * G + hl], w, L);
         acc = fmaf(part_acc[((size_t) slot * G + hl) * HD + d], w, acc);
     }
-    attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
+    attn[(size_t) h * HD + d] = L > 0.0f ? __fdividef(acc, L) : 0.0f;
 }
 
 // attn_merge_kernel's arithmetic in the same chunk order, with two changes that leave every output bit as it was
@@ -865,7 +865,7 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restri
     float L = 0.0f, acc = 0.0f;
     for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
     if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
-    attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
+    attn[(size_t) h * HD + d] = L > 0.0f ? __fdividef(acc, L) : 0.0f;
 }
 
 #if defined(STRATA_HIP_GFX906)

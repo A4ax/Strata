@@ -174,6 +174,13 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-11-23-standard-rx-9070-xt-3900x-1e463ce6](2026-11-23-standard-rx-9070-xt-3900x-1e463ce6/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-bbb73d60](2026-11-23-standard-rx-9070-xt-3900x-bbb73d60/) | Strata standard benchmark: AMD Radeon | 8 |
 
+## 2026-12
+
+| Folder | What | Files |
+| --- | --- | ---: |
+| [2026-12-21-terra-p100-qwen4-1m](2026-12-21-terra-p100-qwen4-1m/) | One Tesla P100 16 GB serving Qwen4-35B-A3B at 1M context (initial report) | 1 |
+| [2026-12-22-terra-p100-qwen4-1m-short-prefill](2026-12-22-terra-p100-qwen4-1m-short-prefill/) | P100 2026-12-22 update: CPU prefill share for short/medium prompts, kernel fixes and fresh benchmark | 2 |
+
 ## Loose files
 
 | File |

@@ -1,0 +1,79 @@
+{
+  "title": "Qwen4-35B-A3B on one Tesla P100-PCIE-16GB (sm_60) at 1M context — 2026-12-22 update",
+  "date": "2026-12-22",
+  "previous": "../2026-12-21-terra-p100-qwen4-1m/results.json",
+  "base": "Niko1221/Strata v0.2.25 (commit 781d7d5) + P100-Strata-Special-Kernels + terra 2026-12-21/22 patches",
+  "binary_md5": "eacfae02eadca1de64712ba959bbbe26",
+  "hardware": {
+    "gpu": "Tesla P100-PCIE-16GB (GP100, sm_60, 56 SMs, 16 GB HBM2, 1328 MHz SM / 715 MHz HBM)",
+    "cpu": "Intel Xeon E5-2673 v4 20C/40T",
+    "ram_gib": 62,
+    "driver": "580.196.07",
+    "cuda_image": "nvidia/cuda:12.4.1",
+    "os": "Ubuntu 26.04.1, kernel 7.0.0-48"
+  },
+  "model": {
+    "name": "Qwen4-35B-A3B UD-Q4_K_XL trunk40",
+    "weights_bytes": 24125000000,
+    "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file (21.76 GB, --ple-io ram)",
+    "drafter": "DFlash2 q4_0-selq4 (RadixArk)",
+    "max_context": 1048576,
+    "kv": "int8",
+    "kv_resident": 20480
+  },
+  "prefill_fresh_2026_12_22": [
+    {"prompt_tokens": 833, "seconds": 1.109, "tok_s": 750.8},
+    {"prompt_tokens": 1660, "seconds": 1.616, "tok_s": 1027.5},
+    {"prompt_tokens": 1955, "seconds": 1.717, "tok_s": 1138.3},
+    {"prompt_tokens": 4220, "seconds": 3.096, "tok_s": 1362.9},
+    {"prompt_tokens": 6639, "seconds": 4.379, "tok_s": 1515.9},
+    {"prompt_tokens": 8832, "seconds": 5.770, "tok_s": 1530.8},
+    {"prompt_tokens": 12848, "seconds": 7.893, "tok_s": 1627.9},
+    {"prompt_tokens": 25743, "seconds": 14.805, "tok_s": 1738.8}
+  ],
+  "long_context_reference": [
+    {"prompt_tokens": 25499, "seconds": 14.495, "tok_s": 1759.2, "note": "fresh fresh-prompt needle prefill before CPU-share change; long path unchanged"},
+    {"prompt_tokens": 62581, "seconds": 37.128, "tok_s": 1685.5, "note": "fresh 64k needle prefill; needle hit exact"},
+    {"prompt_tokens": 1019270, "reused": 1000797, "read": 18473, "read_seconds": 18.644, "tok_s_read": 990.8, "decode_tok_s": 150.7, "note": "2026-12-21 full 1M-context request, still valid for long-context path"}
+  ],
+  "decode": {
+    "benchmark_range_tok_s": "prose/code 105.6-121, reasoning 161-171",
+    "representative_2026_12_22": {
+      "prose": [105.6, 111.3],
+      "code": [109.6, 114.6],
+      "reasoning_high": [161.4, 163.7]
+    },
+    "live_ui_bursts_tok_s": "230-350 on high draft-acceptance thinking/tool output",
+    "spec": 8,
+    "draft_conf": 0.45
+  },
+  "changes": [
+    "CPU prefill share enabled (auto): STRATA_PREFILL_CPU_SHARE unset, CPU_SHARE_MAX=8192, CPU_SHARE_NT=192, STREAM_MIN=8192",
+    "half_moe_ok gate fixed: (T > cpu_share_max() || (stream_all && !cpu_share_on()))",
+    "QSA top-k PER-bucketed dispatch and NB=64 scorer launch bounds",
+    "QSA attention launch bounds (128,5) and row-blocked gather",
+    "Corrected HC sm_60 f16img path (P1), verified quality",
+    "defer_shared overlap, p100g scratch safety, DM16 FP16 expert output",
+    "PLE BF16 HFMA2 allowlist broadened to N=8192/K=2048",
+    "SwiGLU / kernels / QSA merge fast division",
+    "SELECT_LONG_AT=65536, SELECT_HFMA2_NB=64, P100_DM16=1",
+    "Fused MoE v2 prototype remains gated off (slower than cuBLAS)"
+  ],
+  "quality_2026_12_22": {
+    "math": "Four",
+    "logic": "Yes",
+    "bat_ball": "$0.05",
+    "capital_japan": "Tokyo",
+    "code_is_prime": "correct",
+    "json": "correct keys/content inside Markdown fence + commentary (not pure JSON)",
+    "needle_1648": "contains BLUE-FALCON-7492",
+    "needle_3919": "exact SILVER-ORBIT-8831",
+    "needle_25525": "exact BLUE-FALCON-7492",
+    "needle_62581": "exact SILVER-ORBIT-8831"
+  },
+  "notes": [
+    "Tiny prompts (<5k) cannot reach 1600 tok/s on one 16 GB P100: even ~400 tokens route to nearly all 256 experts per layer; ~9.6 GB of non-resident experts cross PCIe per prompt (~0.8 s floor) before dequant/GEMM.",
+    "6-9k prompts: 1,516-1,531 tok/s. 12k+ prompts: 1,628-1,739 tok/s (target range). 25k-64k: 1,686-1,759 tok/s.",
+    "Tried and rejected: KQ_SM60_NCM=1 (illegal memory access), NCM=2 (mixed/no win), ADAPT_OVERLAP=1 (no clear win and requires disabling verify device plan/hits), draft-conf 0.55 + L3_PF=1 (decode regression)."
+  ]
+}

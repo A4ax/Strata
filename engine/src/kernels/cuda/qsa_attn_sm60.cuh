@@ -58,46 +58,48 @@ __device__ __forceinline__ void s8x4_to_h2(uint32_t u, __half2& lo, __half2& hi)
 // Output: lanes (2*h, 2*h+1) hold the full 16-lane sum for head h = lane16 >> 1.
 __device__ __forceinline__ float reduce8_16(float p0, float p1, float p2, float p3,
                                             float p4, float p5, float p6, float p7, int lane16) {
+    const unsigned mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
     const bool b8 = (lane16 & 8) != 0;
-    const float r0 = (b8 ? p4 : p0) + __shfl_xor_sync(0xffffffffu, b8 ? p0 : p4, 8);
-    const float r1 = (b8 ? p5 : p1) + __shfl_xor_sync(0xffffffffu, b8 ? p1 : p5, 8);
-    const float r2 = (b8 ? p6 : p2) + __shfl_xor_sync(0xffffffffu, b8 ? p2 : p6, 8);
-    const float r3 = (b8 ? p7 : p3) + __shfl_xor_sync(0xffffffffu, b8 ? p3 : p7, 8);
+    const float r0 = (b8 ? p4 : p0) + __shfl_xor_sync(mask, b8 ? p0 : p4, 8);
+    const float r1 = (b8 ? p5 : p1) + __shfl_xor_sync(mask, b8 ? p1 : p5, 8);
+    const float r2 = (b8 ? p6 : p2) + __shfl_xor_sync(mask, b8 ? p2 : p6, 8);
+    const float r3 = (b8 ? p7 : p3) + __shfl_xor_sync(mask, b8 ? p3 : p7, 8);
     const bool b4 = (lane16 & 4) != 0;
-    const float q0 = (b4 ? r2 : r0) + __shfl_xor_sync(0xffffffffu, b4 ? r0 : r2, 4);
-    const float q1 = (b4 ? r3 : r1) + __shfl_xor_sync(0xffffffffu, b4 ? r1 : r3, 4);
+    const float q0 = (b4 ? r2 : r0) + __shfl_xor_sync(mask, b4 ? r0 : r2, 4);
+    const float q1 = (b4 ? r3 : r1) + __shfl_xor_sync(mask, b4 ? r1 : r3, 4);
     const bool b2 = (lane16 & 2) != 0;
-    float s = (b2 ? q1 : q0) + __shfl_xor_sync(0xffffffffu, b2 ? q0 : q1, 2);
-    s += __shfl_xor_sync(0xffffffffu, s, 1);
+    float s = (b2 ? q1 : q0) + __shfl_xor_sync(mask, b2 ? q0 : q1, 2);
+    s += __shfl_xor_sync(mask, s, 1);
     return s;
 }
 
 // 12-head reduce-scatter across 16 lanes (half-warp, 15 shuffles).
 // Output: lane16 in 0..11 holds the full 16-lane sum for head h = lane16.
 __device__ __forceinline__ float reduce12_16(const float (&p)[12], int lane16) {
+    const unsigned mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
     const bool b8 = (lane16 & 8) != 0;
-    const float r0 = (b8 ? p[8]  : p[0]) + __shfl_xor_sync(0xffffffffu, b8 ? p[0] : p[8],  8);
-    const float r1 = (b8 ? p[9]  : p[1]) + __shfl_xor_sync(0xffffffffu, b8 ? p[1] : p[9],  8);
-    const float r2 = (b8 ? p[10] : p[2]) + __shfl_xor_sync(0xffffffffu, b8 ? p[2] : p[10], 8);
-    const float r3 = (b8 ? p[11] : p[3]) + __shfl_xor_sync(0xffffffffu, b8 ? p[3] : p[11], 8);
-    const float r4 = p[4] + __shfl_xor_sync(0xffffffffu, p[4], 8);
-    const float r5 = p[5] + __shfl_xor_sync(0xffffffffu, p[5], 8);
-    const float r6 = p[6] + __shfl_xor_sync(0xffffffffu, p[6], 8);
-    const float r7 = p[7] + __shfl_xor_sync(0xffffffffu, p[7], 8);
+    const float r0 = (b8 ? p[8]  : p[0]) + __shfl_xor_sync(mask, b8 ? p[0] : p[8],  8);
+    const float r1 = (b8 ? p[9]  : p[1]) + __shfl_xor_sync(mask, b8 ? p[1] : p[9],  8);
+    const float r2 = (b8 ? p[10] : p[2]) + __shfl_xor_sync(mask, b8 ? p[2] : p[10], 8);
+    const float r3 = (b8 ? p[11] : p[3]) + __shfl_xor_sync(mask, b8 ? p[3] : p[11], 8);
+    const float r4 = p[4] + __shfl_xor_sync(mask, p[4], 8);
+    const float r5 = p[5] + __shfl_xor_sync(mask, p[5], 8);
+    const float r6 = p[6] + __shfl_xor_sync(mask, p[6], 8);
+    const float r7 = p[7] + __shfl_xor_sync(mask, p[7], 8);
     const bool b4 = (lane16 & 4) != 0;
-    const float q0 = (b4 ? r4 : r0) + __shfl_xor_sync(0xffffffffu, b4 ? r0 : r4, 4);
-    const float q1 = (b4 ? r5 : r1) + __shfl_xor_sync(0xffffffffu, b4 ? r1 : r5, 4);
-    const float q2 = (b4 ? r6 : r2) + __shfl_xor_sync(0xffffffffu, b4 ? r2 : r6, 4);
-    const float q3 = (b4 ? r7 : r3) + __shfl_xor_sync(0xffffffffu, b4 ? r3 : r7, 4);
+    const float q0 = (b4 ? r4 : r0) + __shfl_xor_sync(mask, b4 ? r0 : r4, 4);
+    const float q1 = (b4 ? r5 : r1) + __shfl_xor_sync(mask, b4 ? r1 : r5, 4);
+    const float q2 = (b4 ? r6 : r2) + __shfl_xor_sync(mask, b4 ? r2 : r6, 4);
+    const float q3 = (b4 ? r7 : r3) + __shfl_xor_sync(mask, b4 ? r3 : r7, 4);
     const bool b2 = (lane16 & 2) != 0;
-    const float t0 = (b2 ? q2 : q0) + __shfl_xor_sync(0xffffffffu, b2 ? q0 : q2, 2);
-    const float t1 = (b2 ? q3 : q1) + __shfl_xor_sync(0xffffffffu, b2 ? q1 : q3, 2);
+    const float t0 = (b2 ? q2 : q0) + __shfl_xor_sync(mask, b2 ? q0 : q2, 2);
+    const float t1 = (b2 ? q3 : q1) + __shfl_xor_sync(mask, b2 ? q1 : q3, 2);
     const bool b1 = (lane16 & 1) != 0;
-    return (b1 ? t1 : t0) + __shfl_xor_sync(0xffffffffu, b1 ? t0 : t1, 1);
+    return (b1 ? t1 : t0) + __shfl_xor_sync(mask, b1 ? t0 : t1, 1);
 }
 
 template <int kG, int TILE_C>
-__global__ void __launch_bounds__(128, (kG <= 8 ? 6 : 4))
+__global__ void __launch_bounds__(128, (kG <= 8 ? 5 : 4))
 attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
                           const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
                           int n_kv_heads, int page_size, float scale,

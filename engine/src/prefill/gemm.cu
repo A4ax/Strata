@@ -1342,8 +1342,10 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #endif
 
 bool Gemm::bf16_converts_x() const {
-#if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(__HIPCC__)
     return false;
+#elif defined(STRATA_EXPERIMENTAL_SM60)
+    return bf16_path() == 2 && hgemm_sm60_mode() >= 3;
 #else
     return bf16_path() == 1;
 #endif
@@ -1363,7 +1365,7 @@ bool Gemm::bf16_half_supported(int64_t N, int64_t K) const {
 #endif
 }
 
-bool Gemm::bf16_half(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K) {
+bool Gemm::bf16_half(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K, bool x_f16) {
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
     if (T < 128 || !bf16_half_supported(N, K)) return false;
     const int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
@@ -1373,10 +1375,10 @@ bool Gemm::bf16_half(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t 
     for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
         const int64_t n = std::min<int64_t>(x_rows, T - t0);
         const uint16_t* xp = X + t0 * K;
-        bf16_to_f16(xp, tc_x_, n * K, (cudaStream_t) stream_);
+        if (!x_f16) { bf16_to_f16(xp, tc_x_, n * K, (cudaStream_t) stream_); xp = tc_x_; }
         ck(cublasHgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) n, (int) K, &ha1,
                        reinterpret_cast<const __half*>(tc_w_), (int) K,
-                       reinterpret_cast<const __half*>(tc_x_), (int) K, &hb0,
+                       reinterpret_cast<const __half*>(xp), (int) K, &hb0,
                        reinterpret_cast<__half*>(Y + t0 * N), (int) N),
            "cublasHgemm (bf16 HC FP16 out path)");
     }
@@ -1441,7 +1443,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         // 12-15 TFLOPS here against cublasSgemm's 5-7 TFLOPS on the FP32 copies (measured on this P100).
         if (path == 2 && beta == 0.0f && (ldx == 0 || ldx == K) && T >= 128 &&
             ((N == 256 && K == 8192) || (N == 8192 && K == 256) ||
-             (K == 2048 && N >= 8 && N <= 512 && (N & 7) == 0))) {
+             (K == 2048 && N >= 8 && N <= 8192 && (N & 7) == 0))) {
             int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
             if (grow(tc_w_, tc_w_elems_, N * K) && grow(tc_x_, tc_x_elems_, x_rows * K)) {
                 static bool said_hc_fp16 = false;
@@ -1451,12 +1453,42 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                 }
                 bf16_to_f16(W, tc_w_, N * K, (cudaStream_t) stream_);
                 const __half ha1 = __float2half(1.0f), hb0 = __float2half(0.0f);
+                static const int hc_splitk = [] {
+                    const char* e = std::getenv("STRATA_SPLITK_HC");
+                    int v = e ? std::atoi(e) : 4;
+                    return (v == 2 || v == 4 || v == 8) ? v : 0;
+                }();
                 for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
                     const int64_t n = std::min<int64_t>(x_rows, T - t0);
                     const uint16_t* xp = X + t0 * K;
                     if (!x_f16) {
                         bf16_to_f16(xp, tc_x_, n * K, (cudaStream_t) stream_);
                         xp = tc_x_;
+                    }
+                    if (N == 256 && K == 8192 && hc_splitk > 1 && n >= 448) {
+                        int S = hc_splitk;
+                        cublasHandle_t h0 = (cublasHandle_t) ensure_handle_nows();
+                        const bool ws_ok = workspace_ != nullptr && (((uintptr_t) workspace_ & 15u) == 0);
+                        while (S > 1 && (!ws_ok || (size_t) S * (size_t) N * (size_t) n * 2 > ws_bytes_)) S >>= 1;
+                        if (S >= 2 && (S == 2 || S == 4 || S == 8) && h0 != nullptr) {
+                            const int64_t ks = K / S, stride_h = N * n;
+                            ck(cublasHgemmStridedBatched(h0, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) n, (int) ks, &ha1,
+                                                         reinterpret_cast<const __half*>(tc_w_), (int) K, (long long) ks,
+                                                         reinterpret_cast<const __half*>(xp), (int) K, (long long) ks, &hb0,
+                                                         reinterpret_cast<__half*>(workspace_), (int) N, (long long) stride_h, S),
+                               "cublasHgemmStridedBatched (bf16 HC split-K)");
+                            const unsigned threads = (unsigned) std::min<int64_t>(512, (((N >> 3) + 31) & ~31));
+                            if (S == 8)
+                                reduce_widen_sm60<8><<<(unsigned) n, threads, 0, (cudaStream_t) stream_>>>(
+                                    reinterpret_cast<const __half*>(workspace_), Y + t0 * ldy, (int) N, (int) ldy, stride_h, hgemm_sm60_check());
+                            else if (S == 4)
+                                reduce_widen_sm60<4><<<(unsigned) n, threads, 0, (cudaStream_t) stream_>>>(
+                                    reinterpret_cast<const __half*>(workspace_), Y + t0 * ldy, (int) N, (int) ldy, stride_h, hgemm_sm60_check());
+                            else
+                                reduce_widen_sm60<2><<<(unsigned) n, threads, 0, (cudaStream_t) stream_>>>(
+                                    reinterpret_cast<const __half*>(workspace_), Y + t0 * ldy, (int) N, (int) ldy, stride_h, hgemm_sm60_check());
+                            continue;
+                        }
                     }
                     ck(cublasHgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) n, (int) K, &ha1,
                                    reinterpret_cast<const __half*>(tc_w_), (int) K,
@@ -1504,7 +1536,8 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                     bf16_to_f32(W + n0 * K, wf, nn * K, (cudaStream_t) stream_);
                     for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
                         const int64_t n = std::min<int64_t>(x_rows, T - t0);
-                        bf16_to_f32(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
+                        if (x_f16) f16_to_f32(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
+                        else bf16_to_f32(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
                         ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) nn, (int) n, (int) K, &alpha,
                                        wf, (int) K, xf, (int) K, &beta, Y + t0 * ldy + n0, (int) ldy),
                            "cublasSgemm (bf16 on Pascal)");
@@ -1688,7 +1721,7 @@ __global__ void f16_group_swiglu_kernel(const uint16_t* __restrict__ gu, uint16_
     const uint32_t raw = reinterpret_cast<const uint32_t*>(gu)[(size_t) r * n_ff + k];
     const float g = __half2float(__ushort_as_half((uint16_t) (raw & 0xffffu)));
     const float u = __half2float(__ushort_as_half((uint16_t) (raw >> 16)));
-    float v = (g / (1.0f + __expf(-g))) * u;
+    float v = (__fdividef(g, 1.0f + __expf(-g))) * u;
     if (!isnan(v)) v = fminf(fmaxf(v, -65504.0f), 65504.0f);
     h[(size_t) r * n_ff + k] = __half_as_ushort(__float2half_rn(v));
 }

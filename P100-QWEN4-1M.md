@@ -1,33 +1,60 @@
 # Qwen4-35B-A3B on one Tesla P100 (sm_60) at 1M context
 
-Measured on one machine, 2026-12-19..21, with the **P100 sm_60 patchset on top of
+Measured on one machine, 2026-12-19..22, with the **P100 sm_60 patchset on top of
 Strata v0.2.25** (engine 0.1.73). This is a community report and local patchset; it is
 not upstream Strata.
 
 ## Result (one P100-PCIE-16GB, no tensor cores, no dp4a)
 
+### Fresh-prompt prefill (2026-12-22, CPU prefill share enabled)
+
+| Prompt tokens | Time | Speed |
+| ---: | ---: | ---: |
+| 833 | 1.109 s | **751 tok/s** |
+| 1,660 | 1.616 s | **1,028 tok/s** |
+| 1,955 | 1.717 s | **1,138 tok/s** |
+| 4,220 | 3.096 s | **1,363 tok/s** |
+| 6,639 | 4.379 s | **1,516 tok/s** |
+| 8,832 | 5.770 s | **1,531 tok/s** |
+| 12,848 | 7.893 s | **1,628 tok/s** |
+| 25,743 | 14.805 s | **1,739 tok/s** |
+
+Compared with the 2026-12-21 configuration: 1.6k **~797 -> ~1,030 tok/s**,
+3.7k **~1,179 -> ~1,330 tok/s**, 6.6k **~1,395 -> 1,516 tok/s**, and 12k+
+**1,628–1,739 tok/s**.
+
+### Long-context reference (2026-12-21; long path unchanged)
+
 | Test | Prompt tokens | Result |
 | --- | ---: | ---: |
-| Cold prefill, 30k class (synthetic / fresh prompt) | 29,988 | **1,669-1,682 tok/s** (17.79-17.96 s) |
+| Cold prefill, 30k class | 29,988 | **1,669–1,682 tok/s** (17.79–17.96 s) |
 | Cold prefill | 59,568 | 1,663.5 tok/s (35.81 s) |
-| Cold prefill | 16,318 | 1,431.5 tok/s (11.40 s) |
-| Cold prefill | 27,070 | 1,522.1 tok/s (17.78 s) |
+| Cold prefill, needle hit | 62,581 | **1,685.5 tok/s** (37.13 s) |
 | Cold prefill | 98,764 | 1,495.7 tok/s (66.03 s) |
 | Cold prefill | 437,393 | 1,200.6 tok/s (349.78 s) |
 | Cold prefill | 661,072 | 1,042.9 tok/s (633.90 s) |
 | **1M-context request (served successfully)** | **1,019,270** (1,000,797 reused + 18,473 read) | read 18,473 in 18.64 s = **990.8 tok/s**, then 19,076 generated at 150.7 tok/s |
-| Paseo agent, first message (30,215-token prompt) | 30,215 (19,227 reused + 10,988 read) | read 7.7 s = **1,426.9 tok/s** on new tokens (3,924 tok/s effective over whole prompt); 149 out @ 82.4 tok/s |
-| Paseo agent, next turn (51,666 prompt) | 51,666 (31,460 reused + 20,206 read) | read 12.99 s = **1,555.4 tok/s**; 755 out @ 120.9 tok/s |
+| Paseo agent, first message | 30,215 (19,227 reused + 10,988 read) | read 7.7 s = **1,426.9 tok/s** on new tokens; 149 out @ 82.4 tok/s |
+| Paseo agent, next turn | 51,666 (31,460 reused + 20,206 read) | read 12.99 s = **1,555.4 tok/s**; 755 out @ 120.9 tok/s |
 
-**Decode:** ~90-105 tok/s prose, ~120-138 tok/s code (`code400` measured 137.8 tok/s,
-`prose320` 100.6 tok/s), with 220-300 tok/s spikes on high draft-acceptance text
-(DFlash2, spec 8, draft-conf 0.45). Decode is stochastic because acceptance changes
-with the text.
+**Decode:** benchmark harness shows **~106–121 tok/s** on prose/code and
+**~161–171 tok/s** on high-reasoning prompts (DFlash2, spec 8, draft-conf 0.45).
+Live UI bursts reach **230–350 tok/s** on high draft-acceptance thinking/tool output.
+Decode is stochastic because acceptance changes with the text and GPU temperature.
 
 **Context:** `--max-context 1048576` is kept intact (never reduced). KV is int8 with
 `--kv-resident 20480`; Qwen4 is hybrid (10 full-attention + 30 recurrent layers), so
 1M KV is small. A 1,019,270-token request ran correctly as above; 661k cold prefill
 runs at ~1.04k tok/s because QSA block scoring grows with context length.
+
+## Why short prompts are below 1,600 tok/s
+
+At 400+ tokens almost all of the 256 experts per layer are routed to. Only about half
+the experts fit in the 16 GB card; roughly **9.6 GB of non-resident experts cross
+PCIe on every prompt**, a **~0.8 s floor** before dequant/GEMM. The CPU prefill share
+runs part of that pass on the idle 20-core Xeon and lifted short/medium prefill by
+10–30%, but cannot remove the transfer floor. Stable **1,600–1,750 tok/s** begins
+around 12k tokens; 6–9k is ~1,516–1,531 tok/s.
 
 ## Hardware / software
 
@@ -86,7 +113,7 @@ The builder image is `deploy/p100-qwen4-1m/Dockerfile.builder` (`qwen4-p100:buil
 and the runtime image is `deploy/p100-qwen4-1m/Dockerfile` (`qwen4-p100:12.4`). The
 builder image needs a recent CMake (4.5.1 was used; Ubuntu 22.04's 3.22 is too old) -
 install newer CMake in the builder or set `CMAKE_BIN` to e.g. the pip-installed
-`cmake`. Deployed binary reference: md5 `1ea886c8c76f571556ca01101a624235` (128 MB).
+`cmake`. Deployed binary reference: md5 `eacfae02eadca1de64712ba959bbbe26` (128 MB).
 
 ## Run
 
@@ -120,9 +147,10 @@ Key config flags: `--prefill auto:32768 --max-context 1048576 --kv int8 --kv-res
 --conversation-cache-min-tokens 1024 --vision --prompt-cache-every 2048 --prompt-cache 8
 --aux-cpus auto`.
 
-The 67 environment switches are part of the result; the exact set is in
+The 68 environment switches are part of the result; the exact set is in
 `deploy/p100-qwen4-1m/qwen4-35b-q4kxl.docker.json.template` (and in the rendered
-config):
+config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
+(auto), with `CPU_SHARE_MAX=8192`, `CPU_SHARE_NT=192`, and `STREAM_MIN=8192`:
 
 ```json
 {
@@ -138,9 +166,12 @@ config):
   "STRATA_DF2_LOOKUP_SKIP": "8",
   "STRATA_GR_Q8_SM60": "13",
   "STRATA_HGEMM_SM60": "3",
+  "STRATA_ATTN_SM60_HFMA2": "1",
   "STRATA_PATTN_SM60": "0",
   "STRATA_SELECT_SIMT": "3",
   "STRATA_SELECT_LONG": "1",
+  "STRATA_SELECT_LONG_AT": "65536",
+  "STRATA_SELECT_HFMA2_NB": "64",
   "STRATA_SCORES_DX_HFMA2": "1",
   "STRATA_ARGMAX_ROWS_SM70": "1",
   "STRATA_VERIFY_DEVICE_HITS": "1",
@@ -165,16 +196,14 @@ config):
   "STRATA_PF_FUSE_INJECT": "1",
   "STRATA_PF_SG_DOT": "1",
   "STRATA_GDN_CONVL2": "1",
-  "STRATA_ATTN_SM60_HFMA2": "1",
   "STRATA_Q8_INPLACE": "1",
   "STRATA_Q8_INPLACE_MIN_OUT": "128",
-  "STRATA_SELECT_LONG_AT": "0",
   "STRATA_L3_PF": "0",
   "STRATA_L3_PF_TOP": "8",
   "STRATA_L2_PF": "1",
   "STRATA_L2_PF_MIB": "3",
-  "STRATA_PREFILL_CPU_SHARE_MAX": "6144",
-  "STRATA_PREFILL_CPU_SHARE_NT": "256",
+  "STRATA_PREFILL_CPU_SHARE_MAX": "8192",
+  "STRATA_PREFILL_CPU_SHARE_NT": "192",
   "STRATA_GDN_REC_WARP": "3",
   "STRATA_PF_FEWROWS": "0",
   "STRATA_KQ_SM60_NCM": "4",
@@ -187,9 +216,9 @@ config):
   "STRATA_KQ_EXPERT_SM60_F16": "1",
   "STRATA_CPU_WARM": "4",
   "STRATA_P100_GROUP4": "1",
+  "STRATA_P100_DM16": "1",
   "STRATA_PREFILL_ROUTED_STREAM": "1",
-  "STRATA_PREFILL_STREAM_MIN": "6144",
-  "STRATA_PREFILL_CPU_SHARE": "0",
+  "STRATA_PREFILL_STREAM_MIN": "8192",
   "STRATA_PF_HC_REGION": "1",
   "STRATA_EMB_REUSE_ACCOUNT": "1",
   "STRATA_REFILL_DEFER": "1"
@@ -207,20 +236,35 @@ config):
   Q4_K dequant, CPU AVX2 Q5_K kernel (`q5k_dot`), async expert refill
   (`STRATA_REFILL_DEFER`), `STRATA_PF_HC_REGION`, `STRATA_EMB_REUSE_ACCOUNT`,
   `STRATA_GPU_ZERO_HITS`, rope table skip / KV stream fast, clean build-dir fix.
+- 2026-12-22 fixes in this branch:
+  - CPU prefill share enabled for short/medium staged chunks; `half_moe_ok` now
+    allows the share when CPU share is on (`prefill.cpp`).
+  - QSA top-k PER-bucketed dispatch (`<4>/<8>/<12>/<20>/<28>/<33>`) and conditional
+    NB=64 scorer `__launch_bounds__`; select 521→229 ms at 25k.
+  - QSA attention `__launch_bounds__(128,5)`, half-warp shuffle masks fixed (UB),
+    row-blocked gather, QSA merge fast division.
+  - Corrected HC sm_60 `f16img` patch (cublas operand `xp`, fallback `xf16`),
+    verified quality; `defer_shared` overlap; p100g scratch safety; DM16 FP16 expert
+    output (`STRATA_P100_DM16=1`); PLE BF16 HFMA2 allowlist broadened; SwiGLU and
+    kernels fast division.
+  - `STRATA_ADAPT_OVERLAP=1`, KQ NCM=1/2, draft-conf 0.55 and L3 prefetch=1 were
+    tested and reverted/no clear win; NCM=1 caused an illegal memory access.
 - Rejected/experimental code is still in the tree behind disabled switches (for
   example `STRATA_P100_HC_UPMIX=0`, `STRATA_P100_MOE_HFMA2` prototype, unused HC
-  modes 14/15). Do not enable them; mode 15 produced non-finite logits.
+  modes 14/15). Do not enable them; mode 15 produced non-finite logits. The fused
+  MoE v2 kernel is slower than the active cuBLAS path and stays gated off.
 - The HFMA2 FP16 expert/HC paths change logits slightly versus the old path; output
-  was coherent in testing, but the result is not bit-exact to the non-FP16 path.
+  was coherent in testing (needles at 1.6k/3.9k/25k/62k and math/logic/code checks
+  passed), but the result is not bit-exact to the non-FP16 path.
 
 ## Caveats
 
 - One machine, one P100, one prompt distribution: prefill varies with prompt text,
   routing and KV/context length; decode varies strongly with draft acceptance.
-- The 30k 1.67-1.68k figure is a best-case fresh synthetic 24-30k prompt. Agent
-  messages with cold system-prompt changes and shorter first prompts can be
-  ~1.4-1.5k (see first-message row), and long contexts 1M-class drop to ~1.0k
-  because QSA block scoring scales with context.
+- Tiny prompts are PCIe/all-expert bound on 16 GB (see above): 833 tokens ≈ 751 tok/s,
+  1.7k ≈ 1,030 tok/s, 4.2k ≈ 1,363 tok/s. 6–9k ≈ 1,516–1,531 tok/s; 12k+ ≈
+  1,628–1,739 tok/s. Long contexts 1M-class drop to ~1.0k tok/s because QSA block
+  scoring scales with context.
 - RAM matters: the ~20 GiB experts + 21.76 GB Engram table + KV/files must fit.
   Insufficient RAM or a different GPU/arch will change speeds (sm_60 switches are
   no-ops on other GPUs).

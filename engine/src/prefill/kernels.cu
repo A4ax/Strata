@@ -50,7 +50,7 @@ __device__ __forceinline__ uint16_t bf(float f) {
 // The BF16 GEMMs' second operand (STRATA_PREFILL_BF16X2): what the BF16 image `hi` left out of f, itself in BF16.
 // W.hi + W.lo carries ~16 mantissa bits of the activation - the decode path's FP32 x to within ~1e-5.
 __device__ __forceinline__ uint16_t bf_lo(float f, uint16_t hi) { return bf(f - __uint_as_float((uint32_t) hi << 16)); }
-__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigm(float x) { return __fdividef(1.0f, 1.0f + __expf(-x)); }
 __device__ __forceinline__ uint16_t hf(float f) { return __half_as_ushort(__float2half_rn(f)); }
 // A SwiGLU product for an FP16 GEMM: saturated, so a token with a massive activation cannot turn into inf and then
 // NaN in the down projection (decode's q8_1 has room to ~8e6; FP16 ends at 65504).  A NaN stays NaN (fminf/fmaxf
@@ -139,7 +139,7 @@ __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restr
     const float* r = R + row * N;
     float ss = 0.0f;
     for (int d = threadIdx.x; d < N; d += blockDim.x) ss += r[d] * r[d];
-    const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+    const float rs = rsqrtf(block_sum(ss, sh) * (1.0f / (float) N) + eps);
     for (int d = threadIdx.x; d < N; d += blockDim.x) {
         const float v = r[d] * rs * w[c * N + d];
         xn[row * N + d] = v;
@@ -160,7 +160,7 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
     const int64_t xo = (row / HC) * ldx + (int64_t) c * N;   // the BF16 image's row (token stride ldx)
     float ss = 0.0f;
     for (int d = threadIdx.x; d < N; d += blockDim.x) ss += r[d] * r[d];
-    const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+    const float rs = rsqrtf(block_sum(ss, sh) * (1.0f / (float) N) + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
     for (int d = threadIdx.x; d < N; d += blockDim.x) {
         const float v = r[d] * rs * w[c * N + d];
@@ -264,7 +264,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     const int c = (int) (row % HC);
     float* r = R + row * N;
     const int64_t xo = t * ldx + (int64_t) c * N;
-    const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    const float sc = 2.0f * sigm(inj[t * inj_ld + c] * (1.0f / (float) HC));
     if constexpr ((N & 3) == 0) {
         if ((((uintptr_t) r | (uintptr_t) (bo + t * N) | (uintptr_t) (w + c * N)) & 15u) == 0 &&
             (((uintptr_t) (xn16 + xo)) & 7u) == 0 && (xn16_lo == nullptr || (((uintptr_t) (xn16_lo + xo)) & 7u) == 0)) {
@@ -294,7 +294,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
             float ss = 0.0f;
 #pragma unroll
             for (int d = threadIdx.x; d < N; d += 256) ss += xs[d] * xs[d];
-            const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+            const float rs = rsqrtf(block_sum(ss, sh) * (1.0f / (float) N) + eps);
             if (threadIdx.x == 0) rs_out[row] = rs;
             k = 0;
 #pragma unroll
@@ -326,7 +326,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         v[k] = x;
         ss += x * x;
     }
-    const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+    const float rs = rsqrtf(block_sum(ss, sh) * (1.0f / (float) N) + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
     k = 0;
 #pragma unroll
@@ -374,7 +374,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
     const int tid = threadIdx.x;
     const int64_t t = (int64_t) blockIdx.x;
 
-    if (tid < HC) s_sc[tid] = 2.0f * sigm(inj[t * inj_ld + tid] / (float) HC);
+    if (tid < HC) s_sc[tid] = 2.0f * sigm(inj[t * inj_ld + tid] * (1.0f / (float) HC));
     if constexpr (FUSE_COMBINE) {
         if (tid < KU) {
             s_row[tid] = (int64_t) slot[t * KU + tid];
@@ -482,7 +482,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
         float ss = 0.0f;
 #pragma unroll
         for (int d = tid; d < N; d += 256) ss += xs[d] * xs[d];
-        const float rs = rsqrtf(block_sum2(ss, sh) / (float) N + eps);
+        const float rs = rsqrtf(block_sum2(ss, sh) * (1.0f / (float) N) + eps);
         if (tid == 0) rs_out[row] = rs;
 #pragma unroll
         for (int k = 0; k < GRW_PER4; ++k) {
@@ -503,10 +503,10 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
                     xlo4[d4] = make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
                 }
                 if constexpr (FUSE_INJ) {
-                    const float fx0 = __uint_as_float((uint32_t) h0 << 16);
-                    const float fx1 = __uint_as_float((uint32_t) h1 << 16);
-                    const float fx2 = __uint_as_float((uint32_t) h2 << 16);
-                    const float fx3 = __uint_as_float((uint32_t) h3 << 16);
+                    const float fx0 = f16img ? __half2float(__ushort_as_half(o0)) : __uint_as_float((uint32_t) h0 << 16);
+                    const float fx1 = f16img ? __half2float(__ushort_as_half(o1)) : __uint_as_float((uint32_t) h1 << 16);
+                    const float fx2 = f16img ? __half2float(__ushort_as_half(o2)) : __uint_as_float((uint32_t) h2 << 16);
+                    const float fx3 = f16img ? __half2float(__ushort_as_half(o3)) : __uint_as_float((uint32_t) h3 << 16);
 #pragma unroll
                     for (int j = 0; j < HC; ++j) {
                         const uint2 wi2 = __ldg(reinterpret_cast<const uint2*>(w_inj + (int64_t) j * D + (int64_t) c * N) + d4);
@@ -584,7 +584,7 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
     const int64_t t = row / HC;
     const int c = (int) (row % HC);
     float* r = R + row * N;
-    const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    const float sc = 2.0f * sigm(inj[t * inj_ld + c] * (1.0f / (float) HC));
     const float s = *s_l;
     const bool steer = *on != 0 && s != 0.0f;
     float x[GRW_PER];
@@ -620,7 +620,7 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
         x[k] = xv;
         ss += xv * xv;
     }
-    const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+    const float rs = rsqrtf(block_sum(ss, sh) * (1.0f / (float) N) + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
     k = 0;
 #pragma unroll
@@ -632,25 +632,27 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
     }
 }
 __global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restrict__ lo16, uint16_t* __restrict__ lo16_lo,
-                               int64_t n) {
+                               int64_t n, int f16img) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float x = lo[i] / (float) HC;
-    const float v = x / (1.0f + __expf(-x));
+    const float x = lo[i] * (1.0f / (float) HC);
+    const float v = __fdividef(x, 1.0f + __expf(-x));
     const uint16_t h = act16(v);
-    lo16[i] = h;
+    lo16[i] = f16img ? bf_to_hf_conv(h) : h;
     if (lo16_lo) lo16_lo[i] = bf_lo(v, h);
 }
-__global__ void gr_silu4_kernel(const float4* __restrict__ lo, uint2* __restrict__ lo16, int64_t n4) {
+__global__ void gr_silu4_kernel(const float4* __restrict__ lo, uint2* __restrict__ lo16, int64_t n4, int f16img) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
     const float4 a = lo[i];
-    const float x0 = a.x / (float) HC, x1 = a.y / (float) HC, x2 = a.z / (float) HC, x3 = a.w / (float) HC;
-    const uint16_t h0 = act16(x0 / (1.0f + __expf(-x0)));
-    const uint16_t h1 = act16(x1 / (1.0f + __expf(-x1)));
-    const uint16_t h2 = act16(x2 / (1.0f + __expf(-x2)));
-    const uint16_t h3 = act16(x3 / (1.0f + __expf(-x3)));
-    lo16[i] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+    const float x0 = a.x * (1.0f / (float) HC), x1 = a.y * (1.0f / (float) HC), x2 = a.z * (1.0f / (float) HC), x3 = a.w * (1.0f / (float) HC);
+    const uint16_t h0 = act16(__fdividef(x0, 1.0f + __expf(-x0)));
+    const uint16_t h1 = act16(__fdividef(x1, 1.0f + __expf(-x1)));
+    const uint16_t h2 = act16(__fdividef(x2, 1.0f + __expf(-x2)));
+    const uint16_t h3 = act16(__fdividef(x3, 1.0f + __expf(-x3)));
+    const uint16_t o0 = f16img ? bf_to_hf_conv(h0) : h0, o1 = f16img ? bf_to_hf_conv(h1) : h1;
+    const uint16_t o2 = f16img ? bf_to_hf_conv(h2) : h2, o3 = f16img ? bf_to_hf_conv(h3) : h3;
+    lo16[i] = make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16));
 }
 __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restrict__ g, float* __restrict__ mixed,
                               uint16_t* __restrict__ mixed16, int64_t T, uint16_t* __restrict__ mixed_h,
@@ -678,7 +680,7 @@ __global__ void gr_write_kernel(float* __restrict__ R, const float* __restrict__
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * D) return;
     const int64_t t = i / D, c = (i % D) / N, d = i % N;
-    R[i] = fmaf(bo[t * N + d], 2.0f * sigm(inj[t * inj_ld + c] / (float) HC), R[i]);
+    R[i] = fmaf(bo[t * N + d], 2.0f * sigm(inj[t * inj_ld + c] * (1.0f / (float) HC)), R[i]);
 }
 __global__ void gr_broadcast_kernel(const float* __restrict__ e, float* __restrict__ R, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -727,7 +729,7 @@ __global__ void gdn_conv_kernel(float* __restrict__ hist, const float* __restric
     for (int64_t t = 0; t < T; ++t) {
         const float x = qkv[t * C + c];
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-        h[t * C + c] = s / (1.0f + __expf(-s));
+        h[t * C + c] = __fdividef(s, 1.0f + __expf(-s));
         v0 = v1; v1 = v2; v2 = x;
     }
     hist[c * 3] = v0; hist[c * 3 + 1] = v1; hist[c * 3 + 2] = v2;
@@ -749,7 +751,7 @@ __global__ void gdn_conv_tiled_kernel(const float* __restrict__ hist, const floa
     for (int64_t t = t0; t < t1; ++t) {
         const float x = qkv[t * C + c];
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-        h[t * C + c] = s / (1.0f + __expf(-s));
+        h[t * C + c] = __fdividef(s, 1.0f + __expf(-s));
         v0 = v1; v1 = v2; v2 = x;
     }
 }
@@ -770,7 +772,7 @@ __global__ void gdn_conv_l2_kernel(const float* __restrict__ hist, const float* 
     for (int64_t t = t0; t < t1; ++t) {   // gdn_conv_tiled_kernel's loop, verbatim
         const float x = qkv[t * C + c];
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-        h[t * C + c] = s / (1.0f + __expf(-s));
+        h[t * C + c] = __fdividef(s, 1.0f + __expf(-s));
         v0 = v1; v1 = v2; v2 = x;
     }
     if (blockIdx.x >= 2 * HK) return;   // v channels: no norm
@@ -832,16 +834,16 @@ __global__ void __launch_bounds__(128, 8) gdn_conv_l2_reg_kernel(const float* __
             const float s1 = v1 * w0 + v2 * w1 + x0 * w2 + x1 * w3;
             const float s2 = v2 * w0 + x0 * w1 + x1 * w2 + x2 * w3;
             const float s3 = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
-            h[(t + 0) * C + c] = s0 / (1.0f + __expf(-s0));
-            h[(t + 1) * C + c] = s1 / (1.0f + __expf(-s1));
-            h[(t + 2) * C + c] = s2 / (1.0f + __expf(-s2));
-            h[(t + 3) * C + c] = s3 / (1.0f + __expf(-s3));
+            h[(t + 0) * C + c] = __fdividef(s0, 1.0f + __expf(-s0));
+            h[(t + 1) * C + c] = __fdividef(s1, 1.0f + __expf(-s1));
+            h[(t + 2) * C + c] = __fdividef(s2, 1.0f + __expf(-s2));
+            h[(t + 3) * C + c] = __fdividef(s3, 1.0f + __expf(-s3));
             v0 = x1; v1 = x2; v2 = x3;
         }
         for (; t < t1; ++t) {
             const float x = qkv[t * C + c];
             const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-            h[t * C + c] = s / (1.0f + __expf(-s));
+            h[t * C + c] = __fdividef(s, 1.0f + __expf(-s));
             v0 = v1; v1 = v2; v2 = x;
         }
         return;
@@ -859,10 +861,10 @@ __global__ void __launch_bounds__(128, 8) gdn_conv_l2_reg_kernel(const float* __
         const float s1 = v1 * w0 + v2 * w1 + x0 * w2 + x1 * w3;
         const float s2 = v2 * w0 + x0 * w1 + x1 * w2 + x2 * w3;
         const float s3 = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
-        const float o0 = s0 / (1.0f + __expf(-s0));
-        const float o1 = s1 / (1.0f + __expf(-s1));
-        const float o2 = s2 / (1.0f + __expf(-s2));
-        const float o3 = s3 / (1.0f + __expf(-s3));
+        const float o0 = __fdividef(s0, 1.0f + __expf(-s0));
+        const float o1 = __fdividef(s1, 1.0f + __expf(-s1));
+        const float o2 = __fdividef(s2, 1.0f + __expf(-s2));
+        const float o3 = __fdividef(s3, 1.0f + __expf(-s3));
         v0 = x1; v1 = x2; v2 = x3;
         const float q0 = l2_warp_sq(o0);
         const float q1 = l2_warp_sq(o1);
@@ -887,7 +889,7 @@ __global__ void __launch_bounds__(128, 8) gdn_conv_l2_reg_kernel(const float* __
     for (; t < t1; ++t, buf ^= 1) {
         const float x = qkv[t * C + c];
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-        const float o = s / (1.0f + __expf(-s));
+        const float o = __fdividef(s, 1.0f + __expf(-s));
         v0 = v1; v1 = v2; v2 = x;
         const float q = l2_warp_sq(o);
         if (lane == 0) part[buf][0][warp] = q;
@@ -935,7 +937,7 @@ __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float s = a0[i] * wr[i][0] + a1[i] * wr[i][1] + a2[i] * wr[i][2] + xv[i] * wr[i][3];
-            o[i] = s / (1.0f + __expf(-s));
+            o[i] = __fdividef(s, 1.0f + __expf(-s));
             sq = fmaf(o[i], o[i], sq);
         }
         if (norm) {
@@ -1077,7 +1079,7 @@ __global__ void __launch_bounds__(S * RG) gdn_rec_kernel(float* __restrict__ sta
         __syncthreads();
         if (rg == 0) {
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-            const float v = oc * rsqrtf(ss / (float) S + eps) * g_col * sigm(z[t * HV * S + head * S + col]);
+            const float v = oc * rsqrtf(ss * (1.0f / (float) S) + eps) * g_col * sigm(z[t * HV * S + head * S + col]);
             y[t * HV * S + head * S + col] = v;
             y16[t * ld16 + head * S + col] = hf(v);
         }
@@ -2605,7 +2607,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
         if ((col & 31) == 0) wsum[col >> 5] = sp;
         __syncthreads();
         const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-        const float bp = oc * rsqrtf(ss / (float) S + eps) * gamma[col], sg = sigm(z[at]);
+        const float bp = oc * rsqrtf(ss * (1.0f / (float) S) + eps) * gamma[col], sg = sigm(z[at]);
         const size_t o16 = (size_t) (row / HV) * ld16 + (size_t) (row % HV) * S + col;
         if constexpr (WY) {
             const float v = bp * sg;
@@ -3047,7 +3049,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     if ((col & 31) == 0) wsum[col >> 5] = sp;
     __syncthreads();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[t * HV * S + head * S + col]);
+    const float v = oc * rsqrtf(ss * (1.0f / (float) S) + eps) * gamma[col] * sigm(z[t * HV * S + head * S + col]);
     y16[(size_t) t * ld16 + (size_t) head * S + col] = hf(v);   // (the FP32 normalized value is not stored: nothing reads it)
 }
 
@@ -3134,7 +3136,7 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
     if (i >= n * FFC) return;
     const int64_t r = i / FFC, k = i % FFC;
     const float g = gu[r * (2 * FFC) + 2 * k], u = gu[r * (2 * FFC) + 2 * k + 1];
-    h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
+    h16[i] = hf_sat(__fdividef(g, 1.0f + __expf(-g)) * u);
 }
 __global__ void swiglu_il_half_kernel(const uint16_t* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -3157,14 +3159,14 @@ __global__ void swiglu_split_f16_kernel(const float* __restrict__ gu, uint16_t* 
     const int64_t r = i / n_ff, k = i % n_ff;
     const float* row = gu + r * 2 * n_ff;
     const float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
-    h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
+    h16[i] = hf_sat(__fdividef(g, 1.0f + __expf(-g)) * u);
 }
 __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
                                    int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * FFC) return;
     const float a = g[i];
-    h16[i] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);
+    h16[i] = hf_sat(__fdividef(a, 1.0f + __expf(-a)) * u[i]);
 }
 __global__ void swiglu_pair4_kernel(const float4* __restrict__ g, const float4* __restrict__ u,
                                     uint2* __restrict__ h16, int64_t n4) {
@@ -3179,11 +3181,14 @@ __global__ void swiglu_pair4_kernel(const float4* __restrict__ g, const float4* 
 }
 __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
                                      uint16_t* __restrict__ dst, int64_t n, int64_t width) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one uint4 (8 bf16)
-    const int64_t per = width / 8;
-    if (i >= n * per) return;
-    const int64_t r = i / per, j = i % per;
-    reinterpret_cast<uint4*>(dst)[r * per + j] = reinterpret_cast<const uint4*>(x)[(int64_t) src[r] * per + j];
+    const int per = (int) (width / 8);
+    const uint4* x4 = reinterpret_cast<const uint4*>(x);
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    for (int64_t r = blockIdx.x; r < n; r += gridDim.x) {
+        const uint4* s = x4 + (int64_t) __ldg(src + r) * per;
+        uint4* dd = d4 + r * per;
+        for (int j = threadIdx.x; j < per; j += blockDim.x) dd[j] = __ldg(s + j);
+    }
 }
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                    const float* __restrict__ w, const float* __restrict__ shared,
@@ -3408,7 +3413,7 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
     __syncthreads();
     const float amax = fmaxf(wm[0], wm[1]);
-    const uint16_t sb = hf(amax / 127.0f);
+    const uint16_t sb = hf(__fdividef(amax, 127.0f));
     const float sf = __half2float(__ushort_as_half(sb));
     int q = 0;
     if (sf > 0.0f) { q = __float2int_rn(x / sf); q = q < -127 ? -127 : (q > 127 ? 127 : q); }
@@ -3860,14 +3865,14 @@ bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_
     (void) rs; (void) xn16; (void) inj_next_out; (void) T; (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
     return false;
 #else
-    if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || f16img || xn16_lo != nullptr) return false;
+    if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || xn16_lo != nullptr) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
     if ((eff_ldx & 3) != 0 || (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) != 0 ||
         (((uintptr_t) xn16 | (uintptr_t) w_inj_next) & 7u) != 0) return false;
     gr_write_norm_rs_tok_kernel<true, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
         R, bo, nullptr, nullptr, nullptr, nullptr, nullptr, inj, inj_ld, w_norm_next, w_inj_next,
-        eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
+        eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0);
     check("gr_write_norm_rs_inject");
     return true;
 #endif
@@ -3906,7 +3911,7 @@ bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_
     (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
     return false;
 #else
-    if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || f16img || xn16_lo != nullptr) return false;
+    if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || xn16_lo != nullptr) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
     if ((eff_ldx & 3) != 0 ||
@@ -3914,7 +3919,7 @@ bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_
         (((uintptr_t) xn16 | (uintptr_t) w_inj_next) & 7u) != 0) return false;
     gr_write_norm_rs_tok_kernel<true, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
         R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
-        eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
+        eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0);
     check("gr_combine_f32_write_norm_rs_inject");
     return true;
 #endif
@@ -3953,7 +3958,7 @@ bool gr_combine_f16_write_norm_rs_inject(float* R, const uint16_t* Dm16, const i
     (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
     return false;
 #else
-    if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || f16img || xn16_lo != nullptr) return false;
+    if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || xn16_lo != nullptr) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
     if ((eff_ldx & 3) != 0 ||
@@ -3961,7 +3966,7 @@ bool gr_combine_f16_write_norm_rs_inject(float* R, const uint16_t* Dm16, const i
         (((uintptr_t) xn16 | (uintptr_t) w_inj_next) & 7u) != 0) return false;
     gr_write_norm_rs_tok_kernel<true, true, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
         R, nullptr, reinterpret_cast<const float*>(Dm16), slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
-        eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
+        eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0);
     check("gr_combine_f16_write_norm_rs_inject");
     return true;
 #endif
@@ -3973,18 +3978,18 @@ void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t 
         R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_write_cvec_norm_rs");
 }
-void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
+void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo, bool f16img) {
     if (T <= 0) return;
     if constexpr ((LR & 3) == 0) {
         if (!lo16_lo && (((uintptr_t) lo) & 15u) == 0 && (((uintptr_t) lo16) & 7u) == 0) {
             const int64_t n4 = T * (LR / 4);
             gr_silu4_kernel<<<blocks_for(n4), 256, 0, (cudaStream_t) stream>>>(
-                reinterpret_cast<const float4*>(lo), reinterpret_cast<uint2*>(lo16), n4);
+                reinterpret_cast<const float4*>(lo), reinterpret_cast<uint2*>(lo16), n4, f16img ? 1 : 0);
             check("gr_silu");
             return;
         }
     }
-    gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, lo16_lo, T * LR);
+    gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, lo16_lo, T * LR, f16img ? 1 : 0);
     check("gr_silu");
 }
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
@@ -4409,7 +4414,8 @@ void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
 }
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream) {
     if (n <= 0) return;
-    gather_rows16_kernel<<<blocks_for(n * (width / 8)), 256, 0, (cudaStream_t) stream>>>(x16, src, dst16, n, width);
+    const unsigned grid = (unsigned) (n < 4096 ? n : 4096);
+    gather_rows16_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x16, src, dst16, n, width);
     check("gather_rows16");
 }
 namespace {

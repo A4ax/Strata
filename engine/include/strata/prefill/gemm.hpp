@@ -60,7 +60,7 @@ public:
     bool f16_swiglu_half(const uint16_t* X, const uint16_t* W, uint16_t* Hh, int64_t T, int64_t N, int64_t K);
     /// P100 HC up (N 8192, K 256) and down (N 256, K 8192) BF16 -> FP16 GEMM with FP16 output.
     bool bf16_half_supported(int64_t N, int64_t K) const;
-    bool bf16_half(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K);
+    bool bf16_half(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K, bool x_f16 = false);
     /// P100 grouped expert GEMM: L matrices Y[l] = X[l] . W[l]^T, all in FP16 (bits), contiguous per batch.
     bool f16_grouped_batched(const uint16_t* W, const uint16_t* X, uint16_t* Y, int L, int M, int tokens, int K);
     void f16_group_swiglu(const uint16_t* gu, uint16_t* h, int rows, int n_ff);
