@@ -1,9 +1,26 @@
 # Terra P100 — Qwen4-35B-A3B, 2026-12-22 update (THP + CPU share + QSA half scorer)
 
 Single Tesla P100-PCIE-16GB, sm_60, 16 GB, 1M context intact (`--max-context 1048576`).
-Deployed binary reference md5: `83476de2e8ff1068c11c21d312d0c9ac`.
+Deployed binary reference md5: `ba822ac3d8a57bd0d9148cf508890a3d`.
 
 Supersedes [`../2026-12-21-terra-p100-qwen4-1m/results.json`](../2026-12-21-terra-p100-qwen4-1m/results.json).
+
+## Long-context prefill (Item 1, 2026-12-23)
+
+- **643,451-token fresh prompt: 503.831 s = 1,277.1 tok/s**, needle recall exact
+  (`COBALT-HARBOR-5529`). Previous 661k baseline: 633.90 s / 1,042.9 tok/s —
+  **+22.5% long-prefill throughput**.
+- **Wide prompt top-k kernel** (`block_topk_wide_kernel`, used >~135k tokens):
+  REG62→32, STACK0, shared 33,040→16,784 B (16 shared histogram rows + parallel
+  digit scan) → **2 CTAs/SM, 2,048 threads/SM (100% occupancy)**.
+  - 160k context, 128 queries: **0.658 → 0.516 ms (22% faster)**, IDs identical 128/128
+  - 661k context, 64 queries: **1.468 → 1.221 ms (17% faster)**, IDs identical 64/64
+- Register top-k retained for 25k–60k contexts where it remains faster.
+- 25k fresh prefill final check: **14,669 ms = 1,763 tok/s**.
+- Quality: `2+2 → Four`, logic `Yes`, 25k needle exact `SILVER-HARBOR-1234`,
+  643k needle exact `COBALT-HARBOR-5529`.
+- Tested and reverted: QSA scorer QT=16 (slower at 25k/30k); QSA attention
+  6-CTA/RedG3 reduction (slower at 25k: 1,359 vs 1,343 ms).
 
 ## Fresh-prompt prefill
 

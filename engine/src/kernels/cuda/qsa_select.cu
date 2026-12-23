@@ -1140,12 +1140,15 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
 constexpr int TS_MAXQ = 4096;
 __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query is block_topk_wide_kernel<true>'s
 template <bool ONLY_FAILED = false>
-__global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
-                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                               int64_t cap, int32_t* __restrict__ ids) {
+__global__ void __launch_bounds__(TK_T, 2) block_topk_wide_kernel(const float* __restrict__ scores,
+                                                                 const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                                 int64_t cap, int32_t* __restrict__ ids) {
     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
-    __shared__ int hist[TK_T / 32][256];
-    __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
+    // Two warps share a histogram row (16 rows = 16 KiB, two CTAs/SM fit P100's 64 KiB and the
+    // 32-register cap of __launch_bounds__(1024, 2)); the digit scan is the register kernel's parallel scan.
+    constexpr int WH = TK_T / 64;
+    __shared__ int hist[WH][256];
+    __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32], s_scan[TK_T / 32 + 1];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
@@ -1163,30 +1166,43 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     uint32_t prefix = 0;
     int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
-        __syncwarp();
+        if ((warp & 1) == 0)
+            for (int i = lane; i < 256; i += 32) hist[warp >> 1][i] = 0;
+        __syncthreads();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
         for (int64_t b = t; b < nb; b += TK_T) {
             const int w = weight(b);
             if (w == 0) continue;
             const uint32_t k = order_key(sc[b]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp >> 1][(k >> shift) & 255], w);
         }
         __syncthreads();
-        if (t < 256) {                                // fold the warps' histograms into warp 0's
+        if (t < 256) {                                // fold the rows into row 0
             int sum = 0;
-            for (int w2 = 0; w2 < TK_T / 32; ++w2) sum += hist[w2][t];
+            for (int w2 = 0; w2 < WH; ++w2) sum += hist[w2][t];
             hist[0][t] = sum;
         }
         __syncthreads();
-        if (t == 0) {
-            int cum = above, d = 255;
-            for (; d > 0; --d) {
-                if (cum + hist[0][d] >= width) break;
-                cum += hist[0][d];
+        int v = 0, x = 0;
+        if (t < 256) {
+            v = hist[0][255 - t];
+            x = v;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, x, o);
+                if (lane >= o) x += y;
             }
-            s_digit = d;
-            s_above = cum;
+            if (lane == 31) s_scan[warp] = x;
+        }
+        __syncthreads();
+        if (t < 256) {
+            int inc = x;
+            for (int w2 = 0; w2 < warp; ++w2) inc += s_scan[w2];
+            const int before = above + inc - v;
+            if (before < width && (above + inc >= width || t == 255)) {
+                s_digit = 255 - t;
+                s_above = before;
+            }
         }
         __syncthreads();
         prefix |= (uint32_t) s_digit << shift;
@@ -3496,7 +3512,11 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         const char* v = std::getenv("STRATA_TOPK_STREAM");
         return v == nullptr || v[0] != '0';
     }();
-    if (reach > fit || (turing_wide && counted && reach > 22528)) {   // past the register kernel's reach, or Turing's band
+    static const int64_t wide_prompt_min = [] {
+        const char* v = std::getenv("STRATA_TOPK_WIDE_MIN");
+        return v != nullptr ? std::atoll(v) : (int64_t) 22528;
+    }();
+    if (reach > fit || (turing_wide && counted && reach > wide_prompt_min)) {   // past the register kernel's reach, or Turing's band
 #if !defined(__HIPCC__)
         if (counted && nq <= TS_MAXQ && reach > 28672 && topk_sample_on()) {   // one read of the scores (below ~115K cells the wide kernel is as fast)
             block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);

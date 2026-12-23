@@ -1,9 +1,9 @@
 {
-  "title": "Qwen4-35B-A3B on one Tesla P100-PCIE-16GB (sm_60) at 1M context \u2014 2026-12-22 update (THP + CPU share + QSA half scorer)",
+  "title": "Qwen4-35B-A3B on one Tesla P100-PCIE-16GB (sm_60) at 1M context \u2014 2026-12-22/23 update (THP + CPU share + QSA half2 + wide top-k)",
   "date": "2026-12-22",
   "previous": "../2026-12-21-terra-p100-qwen4-1m/results.json",
   "base": "Niko1221/Strata v0.2.25 (commit 781d7d5) + P100-Strata-Special-Kernels + terra 2026-12-21/22 patches",
-  "binary_md5": "83476de2e8ff1068c11c21d312d0c9ac",
+  "binary_md5": "ba822ac3d8a57bd0d9148cf508890a3d",
   "hardware": {
     "gpu": "Tesla P100-PCIE-16GB (GP100, sm_60, 56 SMs, 16 GB HBM2, 1328 MHz SM / 715 MHz HBM)",
     "cpu": "Intel Xeon E5-2673 v4 20C/40T",
@@ -119,7 +119,10 @@
     "Corrected HC sm_60 f16img path (P1), PLE BF16 HFMA2 allowlist N=8192/K=2048, DM16 FP16 expert output",
     "SwiGLU / kernels / QSA merge fast division; defer_shared overlap; p100g scratch safety; PinnedUpload pageable fallback fix (blocking copy)",
     "SELECT_LONG_AT=65536, SELECT_HFMA2_NB=64, P100_DM16=1",
-    "Fused resident hit-plan + doorbell publish kernel (plan+bell 1.33 -> 1.23 ms/window in profile); QSA h2 scorer threshold reach>8192 (no short overhead); final binary 83476de2e8ff1068c11c21d312d0c9ac"
+    "Fused resident hit-plan + doorbell publish kernel (plan+bell 1.33 -> 1.23 ms/window in profile); QSA h2 scorer threshold reach>8192 (no short overhead); final binary 83476de2e8ff1068c11c21d312d0c9ac",
+    "QSA wide prompt top-k kernel: REG62->32 STACK0, shared33040->16784 B via 16 shared histogram rows + parallel digit scan -> 2 CTAs/SM / 2048 threads/SM (100% occupancy); 17-22% faster exact top-k for >135k-token prompt contexts",
+    "Final binary ba822ac3d8a57bd0d9148cf508890a3d; 25k fresh prefill 14,669 ms = 1,763 tok/s",
+    "Rejected: QSA scorer QT=16 (slower at 25k/30k), QSA attention 6-CTA/RedG3 (slower 1,359 vs 1,343 ms at 25k)"
   ],
   "quality_2026_12_22": {
     "math": "Four",
@@ -138,5 +141,21 @@
     "6-9k prompts: 1,467-1,529 tok/s. 10k+: 1,572-1,762 tok/s.",
     "25k-64k: 1,686-1,769 tok/s; 1M-context read reference: 990.8 tok/s (2026-12-21).",
     "Rejected: GR_Q8_PERSIST=1 (decode regression), GR_Q8_SM60=12 (no gain vs 13), Q6_PACKED=1 (+398 MiB VRAM, no clear gain), B6_F16=head (no gain), custom sm60 fused HC upmix (slower than cuBLAS+mix), NCM=1 (illegal access), NCM=2 (mixed), ADAPT_OVERLAP (no clear gain), draft-conf 0.55+L3_PF=1 (regression), STRATA_DF2_ADAPT aggressive policy (prose/code regression; gated off by default)."
+  ],
+  "long_context_2026_12_23": [
+    {
+      "prompt_tokens": 643451,
+      "seconds": 503.831,
+      "tok_s": 1277.1,
+      "needle": "COBALT-HARBOR-5529",
+      "hit": true,
+      "note": "661k-class cold prefill, fresh random prompt; previous 661k baseline 633.90 s / 1,042.9 tok/s -> +22.5% throughput"
+    },
+    {
+      "kernel_bench": "block_topk_wide_kernel ctx160000 nq128 old 0.658 ms -> new 0.516 ms (22% faster), IDs identical 128/128"
+    },
+    {
+      "kernel_bench": "block_topk_wide_kernel ctx661000 nq64 old 1.468 ms -> new 1.221 ms (17% faster), IDs identical 64/64"
+    }
   ]
 }

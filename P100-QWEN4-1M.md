@@ -36,6 +36,7 @@ the short/medium range; THP especially helps decode CPU expert misses.
 | Cold prefill | 98,764 | 1,495.7 tok/s (66.03 s) |
 | Cold prefill | 437,393 | 1,200.6 tok/s (349.78 s) |
 | Cold prefill | 661,072 | 1,042.9 tok/s (633.90 s) |
+| **Cold prefill, Item 1 wide top-k (2026-12-23)** | **643,451** | **1,277.1 tok/s (503.83 s)**; needle exact `COBALT-HARBOR-5529`; **+22.5%** vs previous long baseline |
 | **1M-context request (served successfully)** | **1,019,270** (1,000,797 reused + 18,473 read) | read 18,473 in 18.64 s = **990.8 tok/s**, then 19,076 generated at 150.7 tok/s |
 | Paseo agent, first message | 30,215 (19,227 reused + 10,988 read) | read 7.7 s = **1,426.9 tok/s** on new tokens; 149 out @ 82.4 tok/s |
 | Paseo agent, next turn | 51,666 (31,460 reused + 20,206 read) | read 12.99 s = **1,555.4 tok/s**; 755 out @ 120.9 tok/s |
@@ -116,7 +117,7 @@ The builder image is `deploy/p100-qwen4-1m/Dockerfile.builder` (`qwen4-p100:buil
 and the runtime image is `deploy/p100-qwen4-1m/Dockerfile` (`qwen4-p100:12.4`). The
 builder image needs a recent CMake (4.5.1 was used; Ubuntu 22.04's 3.22 is too old) -
 install newer CMake in the builder or set `CMAKE_BIN` to e.g. the pip-installed
-`cmake`. Deployed binary reference: md5 `83476de2e8ff1068c11c21d312d0c9ac` (128 MB).
+`cmake`. Deployed binary reference: md5 `ba822ac3d8a57bd0d9148cf508890a3d` (128 MB).
 
 ## Run
 
@@ -261,6 +262,8 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
   - P100 batch small-expert grouping DGROUP 8 → 4 (slight medium-prefill gain,
     neutral at 25k); `PinnedUpload` pageable fallback now uses a blocking copy.
   - Fused resident hit-plan + doorbell publish kernel (plan+bell 1.33 → 1.23 ms/window); QSA h2 scorer only for reach > 8,192 blocks.
+  - QSA prompt wide top-k kernel for >~135k tokens: REG62→32, STACK0, shared 33,040→16,784 B, parallel digit scan, **2 CTAs/SM / 2,048 threads/SM**; **17–22% faster exact top-k**; 643,451-token cold prefill **1,277 tok/s** (+22.5% vs old 1,043), needle exact; 25k final **1,763 tok/s**.
+  - Rejected: QSA scorer QT=16 (slower), QSA attention 6-CTA/RedG3 reduction (slower).
   - `STRATA_ADAPT_OVERLAP=1`, KQ NCM=1/2, GR_Q8_PERSIST=1, GR_Q8_SM60=12,
     Q6_PACKED=1, B6_F16=head, custom sm60 fused HC upmix, draft-conf 0.55 and L3
     prefetch=1 were tested and reverted/no clear win (or regression); NCM=1 caused an
