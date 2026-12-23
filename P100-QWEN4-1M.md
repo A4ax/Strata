@@ -54,6 +54,40 @@ HC up uses COLS8, 256 blocks, for mode 13; `kq_dense_sm60` single-tile grid cap 
 the tree behind opt-in `STRATA_DF2_POLICY=1` (default off: it was unstable on
 low-acceptance 29k prompts). `STRATA_CPU_WARM=0` was tested neutral and kept at 4.
 
+### Decode follow-up: native MTP vs DFlash2 (2026-12-23, same 1M/`int8` config)
+
+The deploy template now defaults to **Qwen4's native updated (2026-12-07) MTP
+drafter** instead of DFlash2. Runtime pack: `terminal/tools/qwen4_mtp_rt.py` converts
+the Unsloth `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar to
+`mtp-1207/rt-iq4nl` (`dense.bin` + `experts.bin`, 497 MiB; IQ4_NL routed experts).
+Config delta: `"drafting": "mtp"` and `--mtp mtp-1207/rt-iq4nl --mtp-hnorm stream
+--mtp-q4 all --spec-min-p 0.70`; DFlash2 `--draft*` flags are removed (the DFlash2
+pack and `dflash2` block remain optional for the previous baseline).
+
+Same binary (`4d94676d…`), same prompts, temp 0, reasoning off. Short-context decode
+(3 runs each, prose/code/TCP/chat):
+
+| Prompt | DFlash2 avg tok/s | MTP avg tok/s | MTP gain |
+| --- | ---: | ---: | ---: |
+| CPU instruction pipeline (prose) | 108.9 (104.4/109.2/113.0) | **125.5** (130.2/117.7/128.7) | **+15.2%** |
+| Lock-free C++ ring buffer | 115.8 (120.3/114.5/112.6) | **131.1** (134.2/128.1/130.9) | **+13.2%** |
+| TCP congestion control (prose) | 100.8 (102.2/96.6/103.5) | **113.8** (113.1/112.8/115.5) | **+12.9%** |
+| Meeting-reschedule email (chat) | 112.4 (103.6/120.3/113.2) | **119.3** (114.1/121.0/122.9) | **+6.1%** |
+
+Fresh long-context check (max_tokens 128, needles exact both):
+
+| Prompt tokens | DFlash2 prefill | MTP prefill | DFlash2 decode | MTP decode | Decode gain |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 28,200 | 16,143 ms / 1,746.9 tok/s | 16,286 ms / 1,731.6 tok/s | 1,494 ms / 85.7 tok/s | **1,388 ms / 92.2 tok/s** | **+7.6%** |
+| 65,327 | 37,667 ms / 1,734.4 tok/s | 37,931 ms / 1,722.2 tok/s | 1,638 ms / 78.2 tok/s | **1,508 ms / 84.9 tok/s** | **+8.6%** |
+
+Trade-offs: MTP prefill is ~0.7–0.9% slower on these prompts; MTP pack is 497 MiB
+vs 213 MiB DFlash2 and leaves `5294` startup expert-cache slots vs `5378` (~84
+fewer; prompt borrow `4511` vs `4505`), which slightly changes CPU-vs-GPU expert
+execution and can change greedy text even though needles hit. Acceptance rose from
+69/102→80/122 (28k) and 68/109→78/123 (65k). Raw files and the full table:
+[`docs/bench-results/2026-12-23-terra-p100-qwen4-mtp/`](docs/bench-results/2026-12-23-terra-p100-qwen4-mtp/README.md).
+
 ### Long-context reference (2026-12-21; long path unchanged)
 
 | Test | Prompt tokens | Result |
@@ -69,12 +103,13 @@ low-acceptance 29k prompts). `STRATA_CPU_WARM=0` was tested neutral and kept at 
 | Paseo agent, first message | 30,215 (19,227 reused + 10,988 read) | read 7.7 s = **1,426.9 tok/s** on new tokens; 149 out @ 82.4 tok/s |
 | Paseo agent, next turn | 51,666 (31,460 reused + 20,206 read) | read 12.99 s = **1,555.4 tok/s**; 755 out @ 120.9 tok/s |
 
-**Decode:** the 2026-12-23 benchmark harness shows **114.6 / 104.8 / 90.1 / 79.0 tok/s**
+**Decode:** the 2026-12-23 DFlash2 harness showed **114.6 / 104.8 / 90.1 / 79.0 tok/s**
 at 1k / 32k / 64k / 128k on fresh prose, and live 62k-context Paseo agent turns hit
-**138–145 tok/s** with ~80% draft acceptance. High-reasoning prompts reach **~151–177 tok/s**
-(DFlash2, spec 8, draft-conf 0.45); live UI bursts reach **230–350 tok/s** on high
-draft-acceptance thinking/tool output. Decode is stochastic because acceptance changes
-with the text and GPU temperature.
+**138–145 tok/s** with ~80% draft acceptance. The native MTP follow-up lifts short
+prose/code decode to **~119–131 tok/s** and raises the fresh 28k/65k decode from
+85.7/78.2 to **92.2/84.9 tok/s** (+7.6%/+8.6%) with all needles exact; high-reasoning
+prompts reach ~151–177+ tok/s and live UI bursts reach **230–350 tok/s**. Decode is
+stochastic because acceptance changes with the text and GPU temperature.
 
 **Context:** `--max-context 1048576` is kept intact (never reduced). KV is int8 with
 `--kv-resident 20480`; Qwen4 is hybrid (10 full-attention + 30 recurrent layers), so
@@ -107,12 +142,13 @@ around 12k tokens; 6–9k is ~1,516–1,531 tok/s.
 | --- | ---: | --- |
 | `models/qwen4-35b-a3b-ud-q4kxl-trunk40.gguf` | 24.125 GB | Unsloth Qwen4-35B-A3B UD-Q4_K_XL, trunk40 conversion; also used as `--native-dense-gguf` |
 | `models/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file` | 21.76 GB | Engram / PLE table, read from RAM (`--ple-io ram`) |
-| `dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack` | 223 MB | RadixArk DFlash2 drafter pack |
+| `mtp-1207/rt-iq4nl` (`dense.bin` + `experts.bin`) | 497 MiB | **default MTP drafter**, converted from Unsloth `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` by `terminal/tools/qwen4_mtp_rt.py --experts iq4_nl` |
+| `dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack` | 223 MB | optional previous DFlash2 drafter pack / baseline |
 | `packs/expert-profile-qwen4-40x256.trace.bin` | 81,944 B | Expert trace profile; copy is in `deploy/p100-qwen4-1m/` |
 | `terminal/data/draft_vocab_en.bin` | 162,100 B | Tracked in this repo |
 | `packs/ud-q4kxl` / tokenizer | - | Q4_LITE pack + tokenizer produced by `terminal/tools/qwen4_split_gguf.py`; see `docs/QWEN4_35B.md` |
 
-Do not commit GPU weights, the Engram table or the DFlash2 pack (GitHub 100 MB limit).
+Do not commit GPU weights, the Engram table, the MTP runtime pack or the DFlash2 pack (GitHub 100 MB limit).
 Fetch them from their upstream projects and verify sizes. The original model is
 Qwen4-35B-A3B (Apache-2.0). This config loads the Engram table from system RAM so the
 16 GB card is left for experts + KV.
@@ -177,10 +213,11 @@ pack; it is **not** in this repo, so a fresh pack uses the stock Qwen4 template
 (output persona may differ; speed is the same).
 
 Key config flags: `--prefill auto:32768 --max-context 1048576 --kv int8 --kv-resident
-20480 --ple-io ram --vram-reserve-mib 320 --pcie-frac 0 --spec 8 --draft-conf 0.45
+20480 --ple-io ram --vram-reserve-mib 448 --pcie-frac 0 --mtp mtp-1207/rt-iq4nl
+--mtp-hnorm stream --mtp-q4 all --spec-min-p 0.70 --spec 8 --draft-conf 0.45
 --lookup-chain 2 --conversation-cache-mib 4096 --conversation-cache-slots 4
 --conversation-cache-min-tokens 1024 --vision --prompt-cache-every 2048 --prompt-cache 8
---aux-cpus auto`.
+--aux-cpus auto` (default `drafting: mtp`; DFlash2 args/pack remain optional).
 
 The 67 environment switches are part of the result; the exact set is in
 `deploy/p100-qwen4-1m/qwen4-35b-q4kxl.docker.json.template` (and in the rendered
@@ -295,6 +332,8 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
   - Fused resident hit-plan + doorbell publish kernel (plan+bell 1.33 → 1.23 ms/window); QSA h2 scorer only for reach > 8,192 blocks.
   - QSA prompt wide top-k kernel for >~135k tokens: REG62→32, STACK0, shared 33,040→16,784 B, parallel digit scan, **2 CTAs/SM / 2,048 threads/SM**; **17–22% faster exact top-k**; 643,451-token cold prefill **1,277 tok/s** (+22.5% vs old 1,043), needle exact; 25k final **1,763 tok/s**.
   - 2026-12-23 decode/cache pass: disabled conversation-cache SSD spill (`--conversation-spill-mib 0`, removes ~11 s cold stalls); learned workload profile loaded and saved at `packs/expert-profile-qwen4-workload.trace.bin`; HC Q8 down precomputes `gw_sh[T][HC]` in shared (bit-exact, launch bounds 3); HC Q8 up uses COLS8/256 blocks for mode 13; `kq_dense_sm60` single-tile grid cap is `sm_count()*3 = 168` for Q6_K head/dense; online DFlash2 window chooser behind opt-in `STRATA_DF2_POLICY=1` (off by default). Final benchmark decode **114.6 / 104.8 / 90.1 / 79.0 tok/s** at 1k/32k/64k/128k (vs cb14 110.5 / 93.0 / 81.9 / 85.0); live 62k agent turns **138–145 tok/s**; expert-cache hits 91.8–96.2%.
+  - 2026-12-23 MTP follow-up: native updated (Dec-7) MTP drafter deployed in the template (`drafting: mtp`, `--mtp mtp-1207/rt-iq4nl --mtp-hnorm stream --mtp-q4 all --spec-min-p 0.70`); short-context prose/code/TCP/chat decode **+6–15%** vs DFlash2 (e.g. prose 108.9→125.5, code 115.8→131.1, TCP 100.8→113.8 tok/s), fresh 28k/65k decode 85.7/78.2→**92.2/84.9 tok/s** (+7.6%/+8.6%) with needles exact; prefill ~0.7–0.9% slower; 84 fewer expert slots (5294 vs 5378). Raw data in `docs/bench-results/2026-12-23-terra-p100-qwen4-mtp/`.
+  - 2026-12-23 QSA pair-shared prompt experiment (not included): exact sm60 kernel merging two queries' sorted selections, 256 threads, 2 CTAs/SM, `attn_batch=112`; prefill regressed ~21–23% on 28k/65k prompts (1376/1338 vs 1747/1734 tok/s) due lower occupancy/block count; source/binary reverted. Higher-ROI route was the native MTP swap.
   - Rejected: QSA scorer QT=16 (slower), QSA attention 6-CTA/RedG3 reduction (slower), `STRATA_DF2_POLICY=1` default (unstable low-acceptance 29k), `STRATA_CPU_WARM=0` (neutral).
   - `STRATA_ADAPT_OVERLAP=1`, KQ NCM=1/2, GR_Q8_PERSIST=1, GR_Q8_SM60=12,
     Q6_PACKED=1, B6_F16=head, custom sm60 fused HC upmix, draft-conf 0.55 and L3

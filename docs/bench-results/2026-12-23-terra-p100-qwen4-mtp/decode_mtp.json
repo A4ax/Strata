@@ -1,0 +1,170 @@
+[
+  {
+    "prompt": 386,
+    "gen": 256,
+    "dec_ms": 1966,
+    "tok_s": 130.2,
+    "draft": [
+      172,
+      243
+    ],
+    "chk": 1,
+    "head": "# How a Modern CPU Instruction Pipeline Works  ## The Core Idea  A pipeline lets",
+    "label": "prose",
+    "rep": 0
+  },
+  {
+    "prompt": 386,
+    "gen": 256,
+    "dec_ms": 2175,
+    "tok_s": 117.7,
+    "draft": [
+      156,
+      257
+    ],
+    "chk": 1,
+    "head": "# How a Modern CPU Instruction Pipeline Works  ## The Core Idea  A pipeline brea",
+    "label": "prose",
+    "rep": 1
+  },
+  {
+    "prompt": 386,
+    "gen": 256,
+    "dec_ms": 1989,
+    "tok_s": 128.7,
+    "draft": [
+      166,
+      239
+    ],
+    "chk": 1,
+    "head": "# How a Modern CPU Instruction Pipeline Works  ## The Core Idea  A pipeline lets",
+    "label": "prose",
+    "rep": 2
+  },
+  {
+    "prompt": 383,
+    "gen": 256,
+    "dec_ms": 1907,
+    "tok_s": 134.2,
+    "draft": [
+      174,
+      235
+    ],
+    "chk": 1,
+    "head": "# Lock-Free Ring Buffer in C++  Here's a complete implementation of a single-pro",
+    "label": "code",
+    "rep": 0
+  },
+  {
+    "prompt": 383,
+    "gen": 256,
+    "dec_ms": 1999,
+    "tok_s": 128.1,
+    "draft": [
+      167,
+      251
+    ],
+    "chk": 1,
+    "head": "# Lock-Free Ring Buffer in C++  Here's a complete implementation of a single-pro",
+    "label": "code",
+    "rep": 1
+  },
+  {
+    "prompt": 383,
+    "gen": 256,
+    "dec_ms": 1955,
+    "tok_s": 130.9,
+    "draft": [
+      166,
+      232
+    ],
+    "chk": 1,
+    "head": "# Lock-Free Ring Buffer in C++  Here's a complete implementation of a single-pro",
+    "label": "code",
+    "rep": 2
+  },
+  {
+    "prompt": 385,
+    "gen": 256,
+    "dec_ms": 2264,
+    "tok_s": 113.1,
+    "draft": [
+      151,
+      248
+    ],
+    "chk": 1,
+    "head": "# TCP Congestion Control: A Detailed Explanation  ## The Core Problem  TCP conge",
+    "label": "tcp",
+    "rep": 0
+  },
+  {
+    "prompt": 385,
+    "gen": 256,
+    "dec_ms": 2270,
+    "tok_s": 112.8,
+    "draft": [
+      144,
+      232
+    ],
+    "chk": 1,
+    "head": "# TCP Congestion Control: A Detailed Explanation  ## The Core Problem  TCP conge",
+    "label": "tcp",
+    "rep": 1
+  },
+  {
+    "prompt": 385,
+    "gen": 256,
+    "dec_ms": 2216,
+    "tok_s": 115.5,
+    "draft": [
+      147,
+      231
+    ],
+    "chk": 1,
+    "head": "# TCP Congestion Control: A Detailed Explanation  ## The Core Problem  TCP conge",
+    "label": "tcp",
+    "rep": 2
+  },
+  {
+    "prompt": 387,
+    "gen": 159,
+    "dec_ms": 1393,
+    "tok_s": 114.1,
+    "draft": [
+      94,
+      150
+    ],
+    "chk": 1,
+    "head": "Subject: Request to Reschedule Our Meeting to Thursday  Hi [Colleague's Name],  ",
+    "label": "chat",
+    "rep": 0
+  },
+  {
+    "prompt": 387,
+    "gen": 181,
+    "dec_ms": 1496,
+    "tok_s": 121.0,
+    "draft": [
+      109,
+      167
+    ],
+    "chk": 1,
+    "head": "Subject: Request to Reschedule Our Meeting to Thursday  Hi [Colleague's Name],  ",
+    "label": "chat",
+    "rep": 1
+  },
+  {
+    "prompt": 387,
+    "gen": 190,
+    "dec_ms": 1547,
+    "tok_s": 122.9,
+    "draft": [
+      116,
+      178
+    ],
+    "chk": 1,
+    "head": "Subject: Request to Reschedule Our Meeting to Thursday  Hi [Colleague's Name],  ",
+    "label": "chat",
+    "rep": 2
+  }
+]

@@ -20,3 +20,5 @@ Live Paseo agent turns at ~62k context (serve log, prompt cache reused):
 - 62,907-token prompt = 62,573 reused + 334 read in 856 ms = **390.0 tok/s** prefill; 534 generated in 3,867 ms = **138.1 tok/s** decode; drafts 407/497 (81.9%); expert cache 90.0%.
 
 History files: `baseline_1a998.json`, `baseline_cbbaae.json`, `baseline_cb14.json`, `candidate_fix12_staticprofile.json`.
+
+> **Drafter follow-up (2026-12-23):** the deploy template now defaults to Qwen4's native updated MTP drafter instead of DFlash2. Same binary, same 1M/int8 config: short prose/code decode 104–134 tok/s, fresh 28k/65k decode 92.2/84.9 tok/s vs DFlash2 85.7/78.2 (+7.6%/+8.6%), all needles exact. See [`../2026-12-23-terra-p100-qwen4-mtp/`](../2026-12-23-terra-p100-qwen4-mtp/README.md).

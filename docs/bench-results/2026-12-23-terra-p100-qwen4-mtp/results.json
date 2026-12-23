@@ -1,0 +1,121 @@
+{
+  "date": "2026-12-23",
+  "machine": "Terra: 1x Tesla P100-PCIE-16GB (sm_60), Xeon E5-2673 v4, 62 GiB RAM",
+  "engine_binary_md5": "4d94676db741c26d406193813cf8e791",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL (q4_lite, int8 KV, 1M context)",
+  "drafters": {
+    "dflash2": {
+      "pack": "dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
+      "pack_bytes": 223000000,
+      "args": "--draft dflash2 --draft-tap block-input --draft-conf 0.45 --spec 8"
+    },
+    "mtp": {
+      "pack": "mtp-1207/rt-iq4nl (dense.bin + experts.bin)",
+      "pack_bytes": 497000000,
+      "args": "drafting=mtp; --mtp mtp-1207/rt-iq4nl --mtp-hnorm stream --mtp-q4 all --spec-min-p 0.70 --spec 8 --draft-conf 0.45"
+    }
+  },
+  "short_context_decode": [
+    {
+      "prompt": "prose_pipeline",
+      "df2_avg_tok_s": 108.9,
+      "mtp_avg_tok_s": 125.5,
+      "delta_pct": 15.2,
+      "df2_runs": [
+        104.4,
+        109.2,
+        113.0
+      ],
+      "mtp_runs": [
+        130.2,
+        117.7,
+        128.7
+      ]
+    },
+    {
+      "prompt": "code_ring_buffer",
+      "df2_avg_tok_s": 115.8,
+      "mtp_avg_tok_s": 131.1,
+      "delta_pct": 13.2,
+      "df2_runs": [
+        120.3,
+        114.5,
+        112.6
+      ],
+      "mtp_runs": [
+        134.2,
+        128.1,
+        130.9
+      ]
+    },
+    {
+      "prompt": "prose_tcp",
+      "df2_avg_tok_s": 100.8,
+      "mtp_avg_tok_s": 113.8,
+      "delta_pct": 12.9,
+      "df2_runs": [
+        102.2,
+        96.6,
+        103.5
+      ],
+      "mtp_runs": [
+        113.1,
+        112.8,
+        115.5
+      ]
+    },
+    {
+      "prompt": "chat_email",
+      "df2_avg_tok_s": 112.4,
+      "mtp_avg_tok_s": 119.3,
+      "delta_pct": 6.1,
+      "df2_runs": [
+        103.6,
+        120.3,
+        113.2
+      ],
+      "mtp_runs": [
+        114.1,
+        121.0,
+        122.9
+      ]
+    }
+  ],
+  "long_context": [
+    {
+      "prompt_tokens": 28200,
+      "df2_prefill_ms": 16143,
+      "df2_prefill_tok_s": 1746.9,
+      "mtp_prefill_ms": 16286,
+      "mtp_prefill_tok_s": 1731.6,
+      "df2_decode_ms": 1494,
+      "df2_decode_tok_s": 85.7,
+      "mtp_decode_ms": 1388,
+      "mtp_decode_tok_s": 92.2,
+      "decode_delta_pct": 7.6,
+      "needle_exact": true
+    },
+    {
+      "prompt_tokens": 65327,
+      "df2_prefill_ms": 37667,
+      "df2_prefill_tok_s": 1734.4,
+      "mtp_prefill_ms": 37931,
+      "mtp_prefill_tok_s": 1722.2,
+      "df2_decode_ms": 1638,
+      "df2_decode_tok_s": 78.2,
+      "mtp_decode_ms": 1508,
+      "mtp_decode_tok_s": 84.9,
+      "decode_delta_pct": 8.6,
+      "needle_exact": true
+    }
+  ],
+  "notes": "MTP prefill ~0.7-0.9% slower; MTP pack 497MB vs DFlash2 213MB, expert cache slots 5294 vs 5378, prompt borrow 4511 vs 4505. Needles exact both; greedy output can differ because expert cache placement changes CPU/GPU expert path. Raw files in this folder.",
+  "files": [
+    "README.md",
+    "decode_df2.json",
+    "decode_mtp.json",
+    "long_context_df2.json",
+    "long_context_mtp.json",
+    "results.json"
+  ]
+}

@@ -52,9 +52,13 @@ def main() -> int:
         cfg["args"][cfg["args"].index("--pack") + 1],
         cfg["args"][cfg["args"].index("--native") + 1],
         cfg["args"][cfg["args"].index("--expert-profile") + 1],
-        cfg["args"][cfg["args"].index("--draft-model") + 1],
         cfg["vision"]["exe"],
     ]
+    # The drafter path is optional here: the default Qwen4 config uses the MTP sidecar
+    # (--mtp DIR); older configs may name a DFlash2 pack (--draft-model FILE).
+    for flag in ("--draft-model", "--mtp"):
+        if flag in cfg["args"]:
+            checks.append(cfg["args"][cfg["args"].index(flag) + 1])
     missing = [p for p in checks if not os.path.exists(p)]
     if missing:
         print("warning: these required paths do not exist yet:", file=sys.stderr)

@@ -5,8 +5,10 @@ This folder has the files that make the run reproducible on your own machine.
 
 Target: **one** Tesla P100-PCIE-16GB (16 GB, sm_60), ~62 GiB RAM, CUDA 12.4 Docker
 images, ~85 GB free disk. The config keeps **1,048,576-token context** and the
-benchmarked result is **1,669–1,682 tok/s prefill** on a cold ~30k prompt, **~90–138
-tok/s decode** (spikes 220–300).
+benchmarked result is **1,669–1,682 tok/s prefill** on a cold ~30k prompt. Decode with
+the native updated MTP drafter is **~104–134 tok/s** on short prose/code prompts and
+**92 / 85 tok/s at 28k / 65k context** (vs DFlash2 86 / 78; live agent turns 138–145,
+spikes 220–350).
 
 Nothing here contains model weights, your API key, or private paths.
 
@@ -17,7 +19,7 @@ git clone -b qwen4-p100-terra https://github.com/A4ax/Strata.git
 cd Strata
 export STRATA_DIR="$PWD"
 export DATA_DIR="$HOME/strata-data/qwen4-35b-q4kxl"
-mkdir -p "$DATA_DIR/models/engram" "$DATA_DIR/packs" "$DATA_DIR/dflash2/hf"
+mkdir -p "$DATA_DIR/models/engram" "$DATA_DIR/packs" "$DATA_DIR/dflash2/hf" "$DATA_DIR/mtp-1207"
 ```
 
 `STRATA_DIR` and `DATA_DIR` must be absolute paths, and Docker will mount them at the
@@ -51,6 +53,7 @@ for f in [
     "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
     "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file",
     "mmproj-F16.gguf",
+    "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
 ]:
     hf_hub_download(repo_id="unsloth/Qwen4-35B-A3B-GGUF", filename=f, local_dir=data + "/models")
 for f in ["config.json", "model.safetensors"]:
@@ -65,6 +68,10 @@ PY
     --gguf "$DATA_DIR/models/qwen4-35b-a3b-ud-q4kxl-trunk40.gguf" \
     --out  "$DATA_DIR/packs/ud-q4kxl" --compat-bf16
 
+  .venv/bin/python terminal/tools/qwen4_mtp_rt.py \
+    --gguf "$DATA_DIR/models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" \
+    --out  "$DATA_DIR/mtp-1207/rt-iq4nl" --experts iq4_nl
+
   .venv/bin/python terminal/tools/dflash2_pack.py \
     "$DATA_DIR/dflash2/hf/model.safetensors" "$DATA_DIR/dflash2/hf/config.json" \
     "$DATA_DIR/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack" --q4_0 --q4_0-selector
@@ -73,8 +80,11 @@ cp deploy/p100-qwen4-1m/expert-profile-qwen4-40x256.trace.bin \
    "$DATA_DIR/packs/expert-profile-qwen4-40x256.trace.bin"
 ```
 
-Downloads: ~24 GB trunk shard + 21.76 GB Engram + ~0.8 GB mmproj (DFlash2 is small).
-The original UD-Q4_K_XL second shard is not needed. Do not commit any of these files.
+Downloads: ~24 GB trunk shard + 21.76 GB Engram + ~0.8 GB mmproj + ~2.0 GB MTP
+sidecar. The original UD-Q4_K_XL second shard is not needed. The DFlash2 pack is
+optional (kept for the previous baseline / fallback config); the default config uses
+the native MTP drafter in `$DATA_DIR/mtp-1207/rt-iq4nl` (497 MiB, `dense.bin` +
+`experts.bin`). Do not commit any of these files.
 
 ## 4. Build the engine (binaries)
 
@@ -145,8 +155,8 @@ First start loads the model + fills the expert cache (a few minutes). Expect:
 
 | File | Purpose |
 | --- | --- |
-| `qwen4-35b-q4kxl.docker.json.template` | exact engine config with placeholders (67 env vars, 1M ctx, int8 KV, CPU prefill share auto with MAX=8192/NT=192/STREAM_MIN=8192, THP for the expert arena (STRATA_NO_ARENA_THP unset)) |
-| `render_config.py` | fills the placeholders for your paths/key |
+| `qwen4-35b-q4kxl.docker.json.template` | exact engine config with placeholders (67 env vars, 1M ctx, int8 KV, CPU prefill share auto with MAX=8192/NT=192/STREAM_MIN=8192, THP for the expert arena (STRATA_NO_ARENA_THP unset), **native MTP drafter default**: `drafting=mtp`, `--mtp mtp-1207/rt-iq4nl --mtp-hnorm stream --mtp-q4 all --spec-min-p 0.70`) |
+| `render_config.py` | fills the placeholders for your paths/key (checks `--mtp` or optional `--draft-model`) |
 | `docker-compose.yml` | P100-pinned Compose service |
 | `Dockerfile` / `Dockerfile.builder` | CUDA 12.4 runtime / builder images |
 | `.env.example` | variables the Compose file expects |

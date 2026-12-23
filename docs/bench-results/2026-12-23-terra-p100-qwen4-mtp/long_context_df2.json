@@ -1,0 +1,52 @@
+[
+  {
+    "kind": "short",
+    "i": 0,
+    "hh": "86d182e226cf38aa",
+    "content": "Here's a simple and efficient Python function to check if a number is prime:\n\n```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    if n == 2:\n        return True\n    if n % 2 == 0:\n        return False"
+  },
+  {
+    "kind": "short",
+    "i": 1,
+    "hh": "ae890e18e4c4b527",
+    "content": "The sky is blue because of a phenomenon called Rayleigh scattering: as sunlight travels through Earth's atmosphere, it collides with gas molecules like nitrogen and oxygen, which scatter shorter wavelengths of light \u2014 blue and violet \u2014 much more strongly than longer ones like red and yellow. Although violet light is scattered even more than blue,"
+  },
+  {
+    "kind": "ctx",
+    "target": 32768,
+    "needle": "PAIR-OFF-32768",
+    "needle_hit": true,
+    "wall_s": 17.703,
+    "answer_head": "PAIR-OFF-32768.  A modern CPU cache hierarchy is a layered memory system designed to bridge the speed gap between fast p",
+    "prompt_tokens": 28200,
+    "reused_tokens": 0,
+    "read_tokens": 28200,
+    "prefill_ms": 16143,
+    "prefill_tok_s": 1746.9,
+    "generated_tokens": 128,
+    "decode_ms": 1494,
+    "decode_tok_s": 85.7,
+    "draft_accepted": 69,
+    "draft_total": 102,
+    "checkpoints": 1
+  },
+  {
+    "kind": "ctx",
+    "target": 65536,
+    "needle": "PAIR-OFF-65536",
+    "needle_hit": true,
+    "wall_s": 39.43,
+    "answer_head": "PAIR-OFF-65536  The passage contains this synthetic benchmark identifier in the decode-timing discussion, where it label",
+    "prompt_tokens": 65327,
+    "reused_tokens": 0,
+    "read_tokens": 65327,
+    "prefill_ms": 37667,
+    "prefill_tok_s": 1734.4,
+    "generated_tokens": 128,
+    "decode_ms": 1638,
+    "decode_tok_s": 78.2,
+    "draft_accepted": 68,
+    "draft_total": 109,
+    "checkpoints": 2
+  }
+]
