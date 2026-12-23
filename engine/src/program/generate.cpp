@@ -22157,6 +22157,46 @@ int main(int argc, char** argv) {
             int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
             static const bool df2_adapt_on = [] { const char* e = std::getenv("STRATA_DF2_ADAPT"); return e && e[0] != 0; }();
             double df2_acc_ema = 0.72, df2_adapt_conf = o.draft_conf;
+            static const bool df2_policy_on = [] { const char* e = std::getenv("STRATA_DF2_POLICY"); return e != nullptr && e[0] == '1'; }();
+            // Online DFlash2 window chooser: calibrates the selector's per-depth probabilities against the
+            // observed conditional acceptance and picks the window size with the best expected tokens per ms.
+            // It only decides how many draft rows the verifier checks; emitted tokens are unchanged.
+            double df2_prob_sum[8] = {}, df2_depth_ok[8] = {};
+            int64_t df2_depth_tested[8] = {};
+            double df2_cost_ema[10] = {};
+            int64_t df2_cost_n[10] = {};
+            const double df2_cost_slope = 2.3;
+            auto df2_predict_cost = [&](int t) -> double {
+                if (t >= 0 && t < 10 && df2_cost_n[t] > 0) return df2_cost_ema[t];
+                int best = -1;
+                double bd = 1e9;
+                for (int k = 1; k < 10; ++k)
+                    if (df2_cost_n[k] > 0) {
+                        const double d = std::abs((double) (k - t));
+                        if (d < bd) { bd = d; best = k; }
+                    }
+                if (best > 0) return std::max(2.0, df2_cost_ema[best] + df2_cost_slope * (double) (t - best));
+                return 16.0 + df2_cost_slope * (double) t;
+            };
+            auto df2_pick_window = [&](int cap, const float* dp) -> int {
+                if (cap < 2 || dp == nullptr) return 0;
+                double best_score = -1.0;
+                int best_t = 1;
+                double chain = 1.0, expect = 1.0;
+                for (int t = 1; t <= cap; ++t) {
+                    if (t > 1) {
+                        const int d = t - 2;
+                        if (d >= 8) break;
+                        const double k = (df2_depth_ok[d] + 2.0) / (df2_prob_sum[d] + 2.0);
+                        const double p = std::clamp((double) dp[d] * k, 0.02, 0.99);
+                        chain *= p;
+                        expect += chain;
+                    }
+                    const double score = expect / df2_predict_cost(t);
+                    if (score > best_score) { best_score = score; best_t = t; }
+                }
+                return best_t;
+            };
             std::vector<int32_t> cbuf((size_t) S, 0), ctail;
             strata::spec::PromptLookupSource lookup_src(sfx);
             static const bool chain_fixed = std::getenv("STRATA_LOOKUP_CHAIN_FIXED") != nullptr;   // no policy gate
@@ -23124,6 +23164,10 @@ int main(int argc, char** argv) {
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = (req_df2 && df2_adapt_on) ? df2_adapt_conf : o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
+                        if (df2_policy_on && req_df2 && draft_on && !first_window && !from_sfx && !merged) {
+                            const int tpick = df2_pick_window(std::min(S_mtp, (int) drafts.size() + 1), dprob.data());
+                            if (tpick > 0) T = tpick;
+                        }
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -23468,6 +23512,14 @@ int main(int argc, char** argv) {
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
+                if (df2_policy_on && req_df2 && !from_sfx && !first_window && !merged && chain_n == 0) {
+                    const int ntested = std::min<int>(T_mtp - 1, 8);
+                    for (int d = 0; d < ntested && d <= a; ++d) {
+                        if ((size_t) d < dprob.size()) df2_prob_sum[d] += (double) dprob[(size_t) d];
+                        ++df2_depth_tested[d];
+                        if (d < a) df2_depth_ok[d] += 1.0;
+                    }
+                }
                 if (req_df2 && df2_adapt_on && !first_window && !from_sfx && T_mtp > 1) {
                     const double acc = std::min(1.0, (double) std::max(0, a) / (double) (T_mtp - 1));
                     df2_acc_ema = 0.85 * df2_acc_ema + 0.15 * acc;
@@ -23569,6 +23621,12 @@ int main(int argc, char** argv) {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
+                    if (df2_policy_on && req_df2 && !from_sfx && !first_window && !merged && chain_n == 0 && T_mtp >= 1 && T_mtp < 10) {
+                        const double win_ms = std::max(0.1, msd(round0, tw3));
+                        if (df2_cost_n[T_mtp] == 0) df2_cost_ema[T_mtp] = win_ms;
+                        else df2_cost_ema[T_mtp] = 0.7 * df2_cost_ema[T_mtp] + 0.3 * win_ms;
+                        ++df2_cost_n[T_mtp];
+                    }
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone

@@ -591,6 +591,18 @@ inline int lanes_for(int n_in, int n_out) {
     return n_in >= 4096 ? 16 : 8;
 }
 
+inline int kq_sm_count() {
+    static int cache[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 56;
+    if (cache[dev] == 0) {
+        int n = 0;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0) cache[dev] = n;
+        else cache[dev] = 56;
+    }
+    return cache[dev];
+}
+
 template<int FMT, int NCOLS>
 inline bool launch_cols(const uint8_t* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
     const int tpr = lanes_for(n_in, n_out);
@@ -599,7 +611,8 @@ inline bool launch_cols(const uint8_t* w, const Q81Block* x, float* y, int n_in,
     if (smem > 48 * 1024) return false;
     const int rpb = THREADS / tpr;
     const int groups = (n_out + rpb - 1) / rpb;
-    const int grid = (n_in / 256 <= tb) ? (groups < 448 ? groups : 448) : groups;
+    const int cap = kq_sm_count() * 3;   // single-tile grid-stride: one full occupancy wave, no partial tail
+    const int grid = (n_in / 256 <= tb) ? (groups < cap ? groups : cap) : groups;
     if (tpr == 32) kernel_xmad_v6<FMT, NCOLS, 32><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
     else if (tpr == 16) kernel_xmad_v6<FMT, NCOLS, 16><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
     else kernel_xmad_v6<FMT, NCOLS, 8><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
@@ -616,7 +629,8 @@ inline bool launch_blk32_cols(const uint8_t* w, const Q81Block* x, float* y, int
     const int rpb = THREADS / tpr;
     const int groups = (n_out + rpb - 1) / rpb;
     // Single-tile: grid-stride cap keeps activation staging amortized; multi-tile: 1 group/CTA avoids re-staging!
-    const int grid = (nb32 <= tb) ? (groups < 448 ? groups : 448) : groups;
+    const int cap = kq_sm_count() * 3;
+    const int grid = (nb32 <= tb) ? (groups < cap ? groups : cap) : groups;
     if (tpr == 16) kernel_blk32_xmad<FMT, NCOLS, 16><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
     else kernel_blk32_xmad<FMT, NCOLS, 8><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
     return true;

@@ -3744,6 +3744,20 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
     const auto& reg = q8_packed_registry();
+#if !defined(__HIPCC__)
+    if (ggml_type == 8 && (q8_sm60_on() || q8_inplace_on()) && ncols >= 2 && ncols <= q8sm60::MAX_COLS) {
+        const auto i1 = reg.find(w1), i2 = reg.find(w2);
+        if (i1 != reg.end() && i2 != reg.end() && i1->second.n_in == n_in && i1->second.n_out == n_out &&
+            i2->second.n_in == n_in && i2->second.n_out == n_out) {
+            if (q8sm60::launch_pair(i1->second.qs, i1->second.d, i2->second.qs, i2->second.d,
+                                    static_cast<const Q81Block*>(x_q8_1), y1, y2, n_in, n_out, ncols,
+                                    static_cast<cudaStream_t>(stream))) {
+                launch_check();
+                return true;
+            }
+        }
+    }
+#endif
     if (reg.count(w1) || reg.count(w2)) return false;
     const auto* a = static_cast<const Q80Block*>(w1);
     const auto* b = static_cast<const Q80Block*>(w2);

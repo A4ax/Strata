@@ -28,6 +28,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include "strata/core/geometry.hpp"
 
 #if defined(_WIN32)   // MSVC has no setenv / unsetenv
 #define setenv(k, v, o) _putenv_s((k), (v))
@@ -36,7 +37,7 @@
 
 namespace {
 
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+constexpr int S = (int) strata::core::kCompiledGeometry.ssm_state_size, HK = (int) strata::core::kCompiledGeometry.ssm_k_heads, HV = (int) strata::core::kCompiledGeometry.ssm_v_heads, C = (int) strata::core::kCompiledGeometry.ssm_conv_channels;   // as kernels.cu
 
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {

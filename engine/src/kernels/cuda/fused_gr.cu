@@ -2193,6 +2193,12 @@ static_assert(LR % (WARPS * 4) == 0, "fused_gr Q8_0 read: hc_lr must be a multip
 constexpr int Q8_CPS = N / Q8_KC;                   // chunks per stream
 constexpr int Q8_UPS = (LR + 127) / 128;            // steps of 128 values along an up row: 3 up to hc_lr 384 (Flash-Next 320), 4 for 512 (a fixed 3 dropped columns 384-511)
 constexpr int Q8_SPB = Q8_KC / 128;                 // 5 steps of 4 Q8_0 blocks (8 lanes x 4 values each)
+// Quantized lo (half2 image + amax scales) carried from gr_lo to multiple gr_up blocks in the scratch tail.
+template <int T>
+__host__ __device__ constexpr int q8p_lo_pack_off() { return ((T * (Q8_NKC * PR + Q8_NKC) + 3) / 4) * 4; }
+template <int T>
+__host__ __device__ constexpr int q8p_lo_pack_floats() { return T * (LR / 2 + LR / 32); }
+static_assert(8 * D >= q8p_lo_pack_off<8>() + q8p_lo_pack_floats<8>(), "fused_gr: scratch tail must hold packed lo");
 #if defined(__HIPCC__)
 __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return *(const uint16_t*) p; }
 #else
@@ -4237,7 +4243,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up_q8_sm60_kernel(GrMulti m, co
 }
 
 template <int T>
-__global__ void __launch_bounds__(384) gr_lo_q8_sm60_kernel(GrMulti m, const float* __restrict__ part, const float* __restrict__ ssg) {
+__global__ void __launch_bounds__(384) gr_lo_q8_sm60_kernel(GrMulti m, float* __restrict__ part, const float* __restrict__ ssg) {
 #if defined(__CUDA_ARCH__)
     __shared__ float rsS[HC];
     const int k = blockIdx.x, r = threadIdx.x;
@@ -4262,7 +4268,19 @@ __global__ void __launch_bounds__(384) gr_lo_q8_sm60_kernel(GrMulti m, const flo
     }
     if (r < LR) {
         const float x = sum / (float) HC;
-        m.a[k].lo[r] = x / (1.0f + __expf(-x));
+        const float lv = x / (1.0f + __expf(-x));
+        m.a[k].lo[r] = lv;
+        float am = fabsf(lv);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        const float inv = (am > 0.0f) ? (1.0f / am) : 0.0f;
+        const float s0 = lv * inv;
+        const float s1 = __shfl_down_sync(0xffffffffu, s0, 1);
+        float* pack = part + q8p_lo_pack_off<T>();
+        __half2* lo_h2g = reinterpret_cast<__half2*>(pack);
+        float* lo_scg = pack + T * (LR / 2);
+        if ((r & 1) == 0) lo_h2g[k * (LR / 2) + (r >> 1)] = __floats2half2_rn(s0, s1);
+        if ((r & 31) == 0) lo_scg[k * (LR / 32) + (r >> 5)] = am;
     } else {
         m.a[k].inject_out[r - LR] = sum;
     }
@@ -4626,19 +4644,18 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up_q8_hfma2_sm60_kernel(GrMulti
             const int k = t / HC, c = t - k * HC;
             rsS[k][c] = __ldg(m.a[k].rs + c);
         }
-        for (int idx = t; idx < LR; idx += THREADS) {
-            const int blk32 = idx >> 5;
-            for (int k = 0; k < T; ++k) {
-                const float lv = __ldg(m.a[k].lo + idx);
-                float am = fabsf(lv);
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-                const float inv = (am > 0.0f) ? (1.0f / am) : 0.0f;
-                const float s0 = lv * inv;
-                const float s1 = __shfl_down_sync(0xffffffffu, s0, 1);
-                if ((lane & 1) == 0) lo_h2[k][idx >> 1] = __floats2half2_rn(s0, s1);
-                if (lane == 0) lo_sc[k][blk32] = am;
-            }
+        const float* pack = part + q8p_lo_pack_off<T>();
+        const __half2* lo_h2g = reinterpret_cast<const __half2*>(pack);
+        const float* lo_scg = pack + T * (LR / 2);
+        constexpr int LOH2_U4 = LR / 8;
+        for (int i = t; i < T * LOH2_U4; i += THREADS) {
+            const int k = i / LOH2_U4, j = i - k * LOH2_U4;
+            reinterpret_cast<uint4*>(&lo_h2[k][0])[j] =
+                __ldg(reinterpret_cast<const uint4*>(lo_h2g + (size_t) k * (LR / 2)) + j);
+        }
+        for (int i = t; i < T * (LR / 32); i += THREADS) {
+            const int k = i / (LR / 32), j = i - k * (LR / 32);
+            lo_sc[k][j] = __ldg(lo_scg + i);
         }
     }
     __syncthreads();
@@ -4713,7 +4730,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up_q8_hfma2_sm60_kernel(GrMulti
 // 8x HFMA2 per scale conversion across 2 rows in parallel!
 // =============================================================================================================
 template <int T, int RPW = 2>
-__global__ void __launch_bounds__(THREADS, 4) gr_down_q8p_hfma2_sm60_kernel(GrMulti m, float* __restrict__ part,
+__global__ void __launch_bounds__(THREADS, 3) gr_down_q8p_hfma2_sm60_kernel(GrMulti m, float* __restrict__ part,
                                                                             float* __restrict__ ssg) {
 #if defined(__CUDA_ARCH__)
     static_assert((Q8_KC == 1024 || Q8_KC == 640) && (Q8_KC / 4) <= THREADS,
@@ -4723,6 +4740,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_down_q8p_hfma2_sm60_kernel(GrMu
     __shared__ __align__(16) __half2 xs_h2[T][Q8_KC / 2];
     __shared__ float xs_sc[T][Q8_KC / 32];
     __shared__ float red[WARPS][T];
+    __shared__ float gw_sh[T][HC];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
     const bool inj = rg == RG_;
@@ -4736,6 +4754,12 @@ __global__ void __launch_bounds__(THREADS, 4) gr_down_q8p_hfma2_sm60_kernel(GrMu
     float ssp[P];
 #pragma unroll
     for (int k = 0; k < P; ++k) ssp[k] = 0.0f;
+    if (t < T * HC) {
+        const int gk = t / HC, gc = t - gk * HC;
+        const FusedGrArgs& ga = m.a[gk];
+        gw_sh[gk][gc] = ga.apply ? 2.0f * sigmoidf_(ga.inj_prev[gc] / (float) HC) : 0.0f;
+    }
+    __syncthreads();
     if (t < Q8_KC / 4) {
         const int col = kc * Q8_KC + 4 * t;
         const float4 gn = __ldg(reinterpret_cast<const float4*>(m.a[0].w_norm + col));
@@ -4746,7 +4770,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_down_q8p_hfma2_sm60_kernel(GrMu
             float4 r = __ldg(reinterpret_cast<const float4*>(a.R + col));
             if (a.apply) {
                 const float4 b = __ldg(reinterpret_cast<const float4*>(a.bo_prev + (col - c * N)));
-                const float gw = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
+                const float gw = gw_sh[k][c];
                 r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
@@ -4984,19 +5008,18 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up_q8p_hfma2_sm60_kernel(GrMult
             const int k = t / HC, c = t - k * HC;
             rsS[k][c] = __ldg(m.a[k].rs + c);
         }
-        for (int idx = t; idx < LR; idx += THREADS) {
-            const int blk32 = idx >> 5;
-            for (int k = 0; k < T; ++k) {
-                const float lv = __ldg(m.a[k].lo + idx);
-                float am = fabsf(lv);
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-                const float inv = (am > 0.0f) ? (1.0f / am) : 0.0f;
-                const float s0 = lv * inv;
-                const float s1 = __shfl_down_sync(0xffffffffu, s0, 1);
-                if ((lane & 1) == 0) lo_h2[k][idx >> 1] = __floats2half2_rn(s0, s1);
-                if (lane == 0) lo_sc[k][blk32] = am;
-            }
+        const float* pack = part + q8p_lo_pack_off<T>();
+        const __half2* lo_h2g = reinterpret_cast<const __half2*>(pack);
+        const float* lo_scg = pack + T * (LR / 2);
+        constexpr int LOH2_U4 = LR / 8;
+        for (int i = t; i < T * LOH2_U4; i += THREADS) {
+            const int k = i / LOH2_U4, j = i - k * LOH2_U4;
+            reinterpret_cast<uint4*>(&lo_h2[k][0])[j] =
+                __ldg(reinterpret_cast<const uint4*>(lo_h2g + (size_t) k * (LR / 2)) + j);
+        }
+        for (int i = t; i < T * (LR / 32); i += THREADS) {
+            const int k = i / (LR / 32), j = i - k * (LR / 32);
+            lo_sc[k][j] = __ldg(lo_scg + i);
         }
     }
     __syncthreads();
@@ -5578,7 +5601,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
                         else gr_up_q8p_hfma2_sm60_kernel<T, 8, true><<<N / 8, THREADS, 0, st>>>(m, part, ssg);
                     } else {
                         gr_lo_q8_sm60_kernel<T><<<T, 384, 0, st>>>(m, part, ssg);
-                        if (q8_sm60 == 13) gr_up_q8p_hfma2_sm60_kernel<T, 16, false><<<N / 16, THREADS, 0, st>>>(m, part, ssg);
+                        if (q8_sm60 == 13) gr_up_q8p_hfma2_sm60_kernel<T, 8, false><<<N / 8, THREADS, 0, st>>>(m, part, ssg);
                         else gr_up_q8p_hfma2_sm60_kernel<T, 8, false><<<N / 8, THREADS, 0, st>>>(m, part, ssg);
                     }
                     return;

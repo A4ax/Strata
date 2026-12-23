@@ -20,10 +20,11 @@
 #include <cstring>
 #include <thread>
 #include <vector>
+#include "strata/core/geometry.hpp"
 
 namespace gdnfx {
 
-constexpr int S = 128, HK = 16, HV = 48, VPK = HV / HK, C = 2 * HK * S + HV * S;   // C = 10240
+constexpr int S = (int) strata::core::kCompiledGeometry.ssm_state_size, HK = (int) strata::core::kCompiledGeometry.ssm_k_heads, HV = (int) strata::core::kCompiledGeometry.ssm_v_heads, VPK = HV / HK, C = (int) strata::core::kCompiledGeometry.ssm_conv_channels;   // q4_lite 128/16/32, C=8192
 constexpr float EPS = 1e-6f;                                                      // the engine's L2 / RMS epsilon
 
 struct Rng {   // splitmix64: identical on every platform and compiler

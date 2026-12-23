@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on one Tesla P100 (sm_60) at 1M context
 
-Measured on one machine, 2026-12-19..22, with the **P100 sm_60 patchset on top of
+Measured on one machine, 2026-12-19..23, with the **P100 sm_60 patchset on top of
 Strata v0.2.25** (engine 0.1.73). This is a community report and local patchset; it is
 not upstream Strata.
 
@@ -26,6 +26,34 @@ Compared with the 2026-12-21 configuration: 1.6k **~797 → ~1,037–1,044 tok/s
 **~1,756–1,769 tok/s**. Transparent huge pages and the CPU prefill share both help
 the short/medium range; THP especially helps decode CPU expert misses.
 
+### Decode pass (2026-12-23, final binary md5 `4d94676db741c26d406193813cf8e791`)
+
+Full fresh-context benchmark (same harness, 256 tokens, temp 0, reasoning off, all needles exact):
+
+| Nominal | Actual tokens | Prefill | Decode | Draft accepted |
+|---:|---:|---:|---:|---:|
+| 1k | 1,211 | 1,530 ms / 791.4 tok/s | 2,235 ms / **114.6 tok/s** | 155/223 |
+| 32k | 34,068 | 20,731 ms / 1,643.3 tok/s | 2,442 ms / **104.8 tok/s** | 151/199 |
+| 64k | 64,819 | 37,447 ms / 1,730.9 tok/s | 2,842 ms / **90.1 tok/s** | 139/216 |
+| 128k | 133,823 | 91,807 ms / 1,457.7 tok/s | 3,241 ms / **79.0 tok/s** | 130/196 |
+
+Versus the cb14 baseline (`110.5 / 93.0 / 81.9 / 85.0 tok/s`): 1k +3.7%,
+32k **+12.7%**, 64k **+10.0%**, 128k -7.1% (that run's 128k prefill was also ~6% low;
+single-run variance is a few percent). Expert-cache hit rates: 96.2 / 94.6 / 91.8 / 94.6%.
+
+Live Paseo agent turns at ~62k context (mostly prompt-cache reused):
+- 61,504-token prompt (61,065 reused + 439 read in 991 ms = **443.1 tok/s**) → 1,070 generated in 7,378 ms = **145.0 tok/s**, drafts 837/1,065 (78.6%), cache hit 91.6%.
+- 62,907-token prompt (62,573 reused + 334 read in 856 ms = **390.0 tok/s**) → 534 generated in 3,867 ms = **138.1 tok/s**, drafts 407/497 (81.9%), cache hit 90.0%.
+
+What changed in the pass: disabled the conversation-cache SSD spill that caused
+11 s cold stalls (`--conversation-spill-mib 0`), restored learned workload profile
+load/save, removed the earlier `6b397a21` fix1/2 regression, and added bit-exact
+HC/head fixes (HC down precomputes `gw_sh[T][HC]` in shared with launch bounds 3;
+HC up uses COLS8, 256 blocks, for mode 13; `kq_dense_sm60` single-tile grid cap is
+`sm_count()*3` = 168 for Q6_K head/dense). An online DFlash2 window chooser is in
+the tree behind opt-in `STRATA_DF2_POLICY=1` (default off: it was unstable on
+low-acceptance 29k prompts). `STRATA_CPU_WARM=0` was tested neutral and kept at 4.
+
 ### Long-context reference (2026-12-21; long path unchanged)
 
 | Test | Prompt tokens | Result |
@@ -41,10 +69,12 @@ the short/medium range; THP especially helps decode CPU expert misses.
 | Paseo agent, first message | 30,215 (19,227 reused + 10,988 read) | read 7.7 s = **1,426.9 tok/s** on new tokens; 149 out @ 82.4 tok/s |
 | Paseo agent, next turn | 51,666 (31,460 reused + 20,206 read) | read 12.99 s = **1,555.4 tok/s**; 755 out @ 120.9 tok/s |
 
-**Decode:** benchmark harness shows **~109–122 tok/s** on prose/code and
-**~151–177 tok/s** on high-reasoning prompts (DFlash2, spec 8, draft-conf 0.45).
-Live UI bursts reach **230–350 tok/s** on high draft-acceptance thinking/tool output.
-Decode is stochastic because acceptance changes with the text and GPU temperature.
+**Decode:** the 2026-12-23 benchmark harness shows **114.6 / 104.8 / 90.1 / 79.0 tok/s**
+at 1k / 32k / 64k / 128k on fresh prose, and live 62k-context Paseo agent turns hit
+**138–145 tok/s** with ~80% draft acceptance. High-reasoning prompts reach **~151–177 tok/s**
+(DFlash2, spec 8, draft-conf 0.45); live UI bursts reach **230–350 tok/s** on high
+draft-acceptance thinking/tool output. Decode is stochastic because acceptance changes
+with the text and GPU temperature.
 
 **Context:** `--max-context 1048576` is kept intact (never reduced). KV is int8 with
 `--kv-resident 20480`; Qwen4 is hybrid (10 full-attention + 30 recurrent layers), so
@@ -117,7 +147,8 @@ The builder image is `deploy/p100-qwen4-1m/Dockerfile.builder` (`qwen4-p100:buil
 and the runtime image is `deploy/p100-qwen4-1m/Dockerfile` (`qwen4-p100:12.4`). The
 builder image needs a recent CMake (4.5.1 was used; Ubuntu 22.04's 3.22 is too old) -
 install newer CMake in the builder or set `CMAKE_BIN` to e.g. the pip-installed
-`cmake`. Deployed binary reference: md5 `ba822ac3d8a57bd0d9148cf508890a3d` (128 MB).
+`cmake`. Deployed binary reference: md5 `4d94676db741c26d406193813cf8e791` (128 MB,
+2026-12-23 final; earlier item-1 build was `ba822ac3d8a57bd0d9148cf508890a3d`).
 
 ## Run
 
@@ -263,7 +294,8 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
     neutral at 25k); `PinnedUpload` pageable fallback now uses a blocking copy.
   - Fused resident hit-plan + doorbell publish kernel (plan+bell 1.33 → 1.23 ms/window); QSA h2 scorer only for reach > 8,192 blocks.
   - QSA prompt wide top-k kernel for >~135k tokens: REG62→32, STACK0, shared 33,040→16,784 B, parallel digit scan, **2 CTAs/SM / 2,048 threads/SM**; **17–22% faster exact top-k**; 643,451-token cold prefill **1,277 tok/s** (+22.5% vs old 1,043), needle exact; 25k final **1,763 tok/s**.
-  - Rejected: QSA scorer QT=16 (slower), QSA attention 6-CTA/RedG3 reduction (slower).
+  - 2026-12-23 decode/cache pass: disabled conversation-cache SSD spill (`--conversation-spill-mib 0`, removes ~11 s cold stalls); learned workload profile loaded and saved at `packs/expert-profile-qwen4-workload.trace.bin`; HC Q8 down precomputes `gw_sh[T][HC]` in shared (bit-exact, launch bounds 3); HC Q8 up uses COLS8/256 blocks for mode 13; `kq_dense_sm60` single-tile grid cap is `sm_count()*3 = 168` for Q6_K head/dense; online DFlash2 window chooser behind opt-in `STRATA_DF2_POLICY=1` (off by default). Final benchmark decode **114.6 / 104.8 / 90.1 / 79.0 tok/s** at 1k/32k/64k/128k (vs cb14 110.5 / 93.0 / 81.9 / 85.0); live 62k agent turns **138–145 tok/s**; expert-cache hits 91.8–96.2%.
+  - Rejected: QSA scorer QT=16 (slower), QSA attention 6-CTA/RedG3 reduction (slower), `STRATA_DF2_POLICY=1` default (unstable low-acceptance 29k), `STRATA_CPU_WARM=0` (neutral).
   - `STRATA_ADAPT_OVERLAP=1`, KQ NCM=1/2, GR_Q8_PERSIST=1, GR_Q8_SM60=12,
     Q6_PACKED=1, B6_F16=head, custom sm60 fused HC upmix, draft-conf 0.55 and L3
     prefetch=1 were tested and reverted/no clear win (or regression); NCM=1 caused an

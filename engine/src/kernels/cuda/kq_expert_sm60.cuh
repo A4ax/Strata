@@ -2726,6 +2726,8 @@ inline void launch_down(const NativeExpertLayout& L, long long grid_groups, cuda
         const int ncm = sm60_gu_ncm();
         if (ncm == 2)
             down_q6k_512_kernel_sm60<2><<<grid, 256, down_q8_smem_bytes(L.n_ff, 2), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (ncm == 1)
+            down_q6k_512_kernel_sm60<1><<<grid, 256, down_q8_smem_bytes(L.n_ff, 1), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else
             down_q6k_512_kernel_sm60<4><<<grid, 256, down_q8_smem_bytes(L.n_ff, 4), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else if (L.d_type == 12 || L.d_type == 13 || L.d_type == 14) {
@@ -2745,6 +2747,21 @@ inline void launch_down(const NativeExpertLayout& L, long long grid_groups, cuda
                 default:
                     if (hfma2_on()) down_kq_kernel_xmad<12, 2, true><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                     else down_kq_kernel_xmad<12, 2><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    break;
+            }
+        } else if (ncm == 1) {
+            switch (L.d_type) {
+                case 13:
+                    if (hfma2_on()) down_kq_kernel_xmad<13, 1, true><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    else down_kq_kernel_xmad<13, 1><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    break;
+                case 14:
+                    if (hfma2_on()) down_kq_kernel_xmad<14, 1, true><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    else down_kq_kernel_xmad<14, 1><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    break;
+                default:
+                    if (hfma2_on()) down_kq_kernel_xmad<12, 1, true><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    else down_kq_kernel_xmad<12, 1><<<grid, THREADS, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                     break;
             }
         } else {

@@ -26,8 +26,11 @@
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
 > **Community P100 report — Qwen4-35B-A3B on ONE Tesla P100-PCIE-16GB (16 GB, sm_60):**
-> **1,756–1,769 tok/s prefill** on 25k fresh prompts (6–9k = 1,467–1,529 tok/s), **1,277 tok/s at 643k tokens** (needle exact; +22.5%), **~109–122 tok/s prose/code decode** and **~151–177 tok/s reasoning** (230–350 tok/s live UI bursts on high draft acceptance),
+> **1,756–1,769 tok/s prefill** on 25k fresh prompts (6–9k = 1,467–1,529 tok/s), **1,277 tok/s at 643k tokens** (needle exact; +22.5%),
 > and the **full 1M context window intact** (`--max-context 1048576`; a 1,019,270-token request was served).
+> **Decode (2026-12-23 pass):** fresh-context benchmark **114.6 / 104.8 / 90.1 / 79.0 tok/s** at 1k / 32k / 64k / 128k
+> (32k +12.7%, 64k +10.0% vs prior baseline); live 62k-context Paseo agent turns reached **138–145 tok/s** with ~80% draft acceptance,
+> and high-acceptance reasoning bursts run ~151–177 tok/s (live UI bursts 230–350 tok/s).
 > Short prompts are PCIe/all-expert bound on 16 GB: 1.6k ≈ 1,040 tok/s, 3.7k ≈ 1,339 tok/s, 6.2k ≈ 1,521 tok/s.
 > This is one P100 card only — no tensor cores, no DP4A, 62 GiB RAM. See [config, build, numbers and caveats](P100-QWEN4-1M.md).
 

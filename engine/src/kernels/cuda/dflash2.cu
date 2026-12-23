@@ -184,15 +184,30 @@ __global__ void copy_rows_kernel(const float* __restrict__ in, float* __restrict
 
 // ---- attention.  grid (n_kv * (gqa / 4), kDf2MaxChunks), 128 threads.  Each block handles 32 queries (4 heads x 8 rows) of one K/V head;
 // S = Q K^T in 4 x 4 register tiles (64 threads), the online softmax per query, O += P V in 4 x 8 register tiles (128 threads).
-constexpr int AS = 132;   // smem row stride of the Q / K / V tiles (float4 aligned, conflict-free for the 4 x 4 tiles)
+constexpr int AS = 132;   // FP32 reference stride (kept for the other backends)
+constexpr int AS_H = 136; // FP16 Q/K/V staging stride: 128 halves + 8 pad, 16-byte aligned rows, 26.7 KB shared
 constexpr int PS = 36;    // stride of the transposed probabilities P[key][query]
+#if !defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ float4 df2_ld4h(const __half* p) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(p);
+    union { uint32_t u; __half2 h; } a, b;
+    a.u = raw.x; b.u = raw.y;
+    const float2 f0 = __half22float2(a.h), f1 = __half22float2(b.h);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+__device__ __forceinline__ void df2_st4h(__half* p, float4 v) {
+    __half2* h = reinterpret_cast<__half2*>(p);
+    h[0] = __floats2half2_rn(v.x, v.y);
+    h[1] = __floats2half2_rn(v.z, v.w);
+}
+#endif
 __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
                                                        const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr,
                                                        int n_kv, int gqa, int rows) {
-    __shared__ __align__(16) float Qs[32 * AS];
-    __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
+    __shared__ __align__(16) __half Qs[32 * AS_H];
+    __shared__ __align__(16) __half Ks[32 * AS_H];   // the K tile, then the V tile
     __shared__ __align__(16) float Ps[32 * PS];
     __shared__ float Sc[32 * 33];
     __shared__ float m_s[32], l_s[32], corr_s[32];
@@ -220,7 +235,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
         const int row = a >> 2, g = a & 3;
         float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_heads + q_head_base + g) * HD + d4 * 4);
         v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
-        *reinterpret_cast<float4*>(&Qs[a * AS + d4 * 4]) = v;
+        df2_st4h(&Qs[a * AS_H + d4 * 4], v);
     }
     if (tid < 32) { m_s[tid] = -INFINITY; l_s[tid] = 0.0f; }
     float O[4][8];
@@ -245,7 +260,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
-            *reinterpret_cast<float4*>(&Ks[t * AS + d4 * 4]) = reg[u];
+            df2_st4h(&Ks[t * AS_H + d4 * 4], reg[u]);
         }
     };
     float4 kreg[8], vreg[8];
@@ -270,9 +285,9 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
             for (int d = 0; d < ((variant & 1) ? 0 : HD); d += 4) {
                 float4 qv[4], kv[4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) qv[i] = *reinterpret_cast<const float4*>(&Qs[(qg * 4 + i) * AS + d]);
+                for (int i = 0; i < 4; ++i) qv[i] = df2_ld4h(&Qs[(qg * 4 + i) * AS_H + d]);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) kv[j] = *reinterpret_cast<const float4*>(&Ks[(kg * 4 + j) * AS + d]);
+                for (int j = 0; j < 4; ++j) kv[j] = df2_ld4h(&Ks[(kg * 4 + j) * AS_H + d]);
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -325,8 +340,8 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
 #pragma unroll 4
             for (int t = 0; t < ((variant & 2) ? 0 : 32); ++t) {
                 const float4 p4 = *reinterpret_cast<const float4*>(&Ps[t * PS + qg_pv * 4]);
-                const float4 va = *reinterpret_cast<const float4*>(&Ks[t * AS + dg_pv * 8]);
-                const float4 vb = *reinterpret_cast<const float4*>(&Ks[t * AS + dg_pv * 8 + 4]);
+                const float4 va = df2_ld4h(&Ks[t * AS_H + dg_pv * 8]);
+                const float4 vb = df2_ld4h(&Ks[t * AS_H + dg_pv * 8 + 4]);
                 const float pv[4] = {p4.x, p4.y, p4.z, p4.w};
                 const float vv[8] = {va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w};
 #pragma unroll

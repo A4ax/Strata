@@ -198,20 +198,29 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
     const uint2* v8  = reinterpret_cast<const uint2*>(p.v_q);
     const __half2 z2 = __float2half2_rn(0.0f);
 
+    auto tile_row = [&](int tile) -> int {
+        if (t >= TILE_C) return -1;
+        const int c0 = tile * TILE_C;
+        if (t >= min(TILE_C, n_ids - c0)) return -1;
+        const int cell = __ldg(ids + c0 + t);
+        int page, rem;
+        if (page_size == 4) {
+            page = __ldg(p.page_table + (cell >> 2));
+            rem = cell & 3;
+        } else {
+            page = __ldg(p.page_table + cell / page_size);
+            rem = cell % page_size;
+        }
+        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + rem : -1;
+    };
+    int rnext = (t < TILE_C) ? tile_row(tile_beg) : -1;
+    if (t < TILE_C) srow[t] = rnext;
+    __syncthreads();
     for (int tile = tile_beg; tile < tile_end; ++tile) {
         const int c0 = tile * TILE_C;
         const int n_here = min(TILE_C, n_ids - c0);
-
-        if (t < TILE_C) {
-            int r = -1;
-            if (t < n_here) {
-                const int cell = ids[c0 + t];
-                const int page = p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
-            }
-            srow[t] = r;
-        }
-        __syncthreads();
+        // hide the next tile's ids/page-table lookup behind this tile's Q.K and P.V
+        rnext = (t < TILE_C && tile + 1 < tile_end) ? tile_row(tile + 1) : -1;
 
         // 1. Q.K score phase: 8 half-warps, 2 cells in flight per half-warp (LDG.128)
         for (int iter = 0; iter < TILE_C; iter += 16) {
@@ -221,10 +230,10 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
             const int rb = (cb < n_here) ? srow[cb] : -1;
 
             if (ra >= 0 && rb >= 0) {
-                const uint4 ka = k16[(long long) ra * 16 + lane16];
-                const uint4 kb = k16[(long long) rb * 16 + lane16];
-                const float ksca = __half2float(__ushort_as_half(p.k_scale[(long long) ra * 4 + k_grp]));
-                const float kscb = __half2float(__ushort_as_half(p.k_scale[(long long) rb * 4 + k_grp]));
+                const uint4 ka = __ldg(k16 + (long long) ra * 16 + lane16);
+                const uint4 kb = __ldg(k16 + (long long) rb * 16 + lane16);
+                const float ksca = __half2float(__ushort_as_half(__ldg(p.k_scale + (long long) ra * 4 + k_grp)));
+                const float kscb = __half2float(__ushort_as_half(__ldg(p.k_scale + (long long) rb * 4 + k_grp)));
                 __half2 kha[8], khb[8];
                 s8x4_to_h2(ka.x, kha[0], kha[1]); s8x4_to_h2(ka.y, kha[2], kha[3]);
                 s8x4_to_h2(ka.z, kha[4], kha[5]); s8x4_to_h2(ka.w, kha[6], kha[7]);
@@ -280,8 +289,8 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
                         if (lane16 < kG) sm.sp[lane16][c] = -FLT_MAX;
                         return;
                     }
-                    const uint4 k = k16[(long long) r * 16 + lane16];
-                    const float ksc = __half2float(__ushort_as_half(p.k_scale[(long long) r * 4 + k_grp]));
+                    const uint4 k = __ldg(k16 + (long long) r * 16 + lane16);
+                    const float ksc = __half2float(__ushort_as_half(__ldg(p.k_scale + (long long) r * 4 + k_grp)));
                     __half2 kh[8];
                     s8x4_to_h2(k.x, kh[0], kh[1]); s8x4_to_h2(k.y, kh[2], kh[3]);
                     s8x4_to_h2(k.z, kh[4], kh[5]); s8x4_to_h2(k.w, kh[6], kh[7]);
@@ -430,32 +439,33 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
         for (; c + 12 < n_here; c += 16) {
             const int r0 = srow[c], r1 = srow[c + 4], r2 = srow[c + 8], r3 = srow[c + 12];
             if ((r0 | r1 | r2 | r3) >= 0) {
-                const uint2 vr0 = v8[(long long) r0 * 32 + lane];
-                const uint2 vr1 = v8[(long long) r1 * 32 + lane];
-                const uint2 vr2 = v8[(long long) r2 * 32 + lane];
-                const uint2 vr3 = v8[(long long) r3 * 32 + lane];
-                const uint16_t s0 = p.v_scale[(long long) r0 * 4 + v_grp];
-                const uint16_t s1 = p.v_scale[(long long) r1 * 4 + v_grp];
-                const uint16_t s2 = p.v_scale[(long long) r2 * 4 + v_grp];
-                const uint16_t s3 = p.v_scale[(long long) r3 * 4 + v_grp];
+                const uint2 vr0 = __ldg(v8 + (long long) r0 * 32 + lane);
+                const uint2 vr1 = __ldg(v8 + (long long) r1 * 32 + lane);
+                const uint2 vr2 = __ldg(v8 + (long long) r2 * 32 + lane);
+                const uint2 vr3 = __ldg(v8 + (long long) r3 * 32 + lane);
+                const uint16_t s0 = __ldg(p.v_scale + (long long) r0 * 4 + v_grp);
+                const uint16_t s1 = __ldg(p.v_scale + (long long) r1 * 4 + v_grp);
+                const uint16_t s2 = __ldg(p.v_scale + (long long) r2 * 4 + v_grp);
+                const uint16_t s3 = __ldg(p.v_scale + (long long) r3 * 4 + v_grp);
                 fold_v8(c,      vr0, s0);
                 fold_v8(c + 4,  vr1, s1);
                 fold_v8(c + 8,  vr2, s2);
                 fold_v8(c + 12, vr3, s3);
             } else {
-                if (r0 >= 0) fold_v8(c,      v8[(long long) r0 * 32 + lane], p.v_scale[(long long) r0 * 4 + v_grp]);
-                if (r1 >= 0) fold_v8(c + 4,  v8[(long long) r1 * 32 + lane], p.v_scale[(long long) r1 * 4 + v_grp]);
-                if (r2 >= 0) fold_v8(c + 8,  v8[(long long) r2 * 32 + lane], p.v_scale[(long long) r2 * 4 + v_grp]);
-                if (r3 >= 0) fold_v8(c + 12, v8[(long long) r3 * 32 + lane], p.v_scale[(long long) r3 * 4 + v_grp]);
+                if (r0 >= 0) fold_v8(c, __ldg(v8 + (long long) r0 * 32 + lane), __ldg(p.v_scale + (long long) r0 * 4 + v_grp));
+                if (r1 >= 0) fold_v8(c + 4, __ldg(v8 + (long long) r1 * 32 + lane), __ldg(p.v_scale + (long long) r1 * 4 + v_grp));
+                if (r2 >= 0) fold_v8(c + 8, __ldg(v8 + (long long) r2 * 32 + lane), __ldg(p.v_scale + (long long) r2 * 4 + v_grp));
+                if (r3 >= 0) fold_v8(c + 12, __ldg(v8 + (long long) r3 * 32 + lane), __ldg(p.v_scale + (long long) r3 * 4 + v_grp));
             }
         }
         for (; c < n_here; c += 4) {
             const int r0 = srow[c];
-            if (r0 >= 0) fold_v8(c, v8[(long long) r0 * 32 + lane], p.v_scale[(long long) r0 * 4 + v_grp]);
+            if (r0 >= 0) fold_v8(c, __ldg(v8 + (long long) r0 * 32 + lane), __ldg(p.v_scale + (long long) r0 * 4 + v_grp));
         }
 
         // Reduce 4 warps into FP32 out_acc[kG], 4 heads at a time
         __syncthreads();
+        if (t < TILE_C) srow[t] = rnext;   // all reads of this tile's srow/P.V done; reduction barriers publish it
 #pragma unroll
         for (int h0 = 0; h0 < kG; h0 += 4) {
 #pragma unroll

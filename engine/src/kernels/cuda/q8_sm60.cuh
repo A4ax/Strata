@@ -354,6 +354,150 @@ __global__ void kernel_hfma2(const int8_t* __restrict__ qs, const half* __restri
     }
 }
 
+// Fused packed-Q8_0 gate+up pair: stages the q8_1 activation tile once, then runs the exact kernel_hfma2 dot
+// body for projection 1 and projection 2 in the same CTA.  Each projection keeps the original operation order,
+// so y1/y2 are bitwise identical to two separate kernel_hfma2 launches.
+template<int NCOLS, int TPR>
+__launch_bounds__(THREADS, 2)
+__global__ void kernel_hfma2_pair(const int8_t* __restrict__ qs1, const half* __restrict__ dpl1,
+                                  const int8_t* __restrict__ qs2, const half* __restrict__ dpl2,
+                                  const Q81Block* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                                  int n_in, int n_out, int tile_b) {
+    extern __shared__ int4 q8sm60_smem[];
+    uint4* sx_u4 = reinterpret_cast<uint4*>(q8sm60_smem);
+    const int nb = n_in / 32;
+    const std::size_t col_u4 = std::size_t(tile_b) * 4u;
+    float* sd = reinterpret_cast<float*>(sx_u4 + std::size_t(NCOLS) * col_u4);
+    constexpr int RPB = THREADS / TPR;
+    const int lane = int(threadIdx.x) % TPR;
+    const int rloc = int(threadIdx.x) / TPR;
+    const int groups = (n_out + RPB - 1) / RPB;
+    auto stage_tile = [&](int b0, int cur_b) {
+        for (int idx = int(threadIdx.x); idx < NCOLS * cur_b; idx += THREADS) {
+            const int j = idx / cur_b, lb = idx % cur_b;
+            const Q81Block* xb = x + std::size_t(j) * nb + (b0 + lb);
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(xb->qs);
+            uint4* col_dst = sx_u4 + std::size_t(j) * col_u4;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t v0 = src[2 * i], v1 = src[2 * i + 1];
+                __half2 h0, h1, h2, h3;
+                x_u32_to_h2_div128(v0, h0, h1);
+                x_u32_to_h2_div128(v1, h2, h3);
+                col_dst[swz_u4(lb, i)] = make_uint4(
+                    *reinterpret_cast<const uint32_t*>(&h0),
+                    *reinterpret_cast<const uint32_t*>(&h1),
+                    *reinterpret_cast<const uint32_t*>(&h2),
+                    *reinterpret_cast<const uint32_t*>(&h3));
+            }
+            sd[j * tile_b + lb] = 128.0f * __low2float(xb->ds);
+        }
+        __syncthreads();
+    };
+    const bool single_tile = (nb <= tile_b);
+    if (single_tile) stage_tile(0, nb);
+    for (int g = int(blockIdx.x); g < groups; g += int(gridDim.x)) {
+        const int row = g * RPB + rloc;
+        float acc1[NCOLS];
+        float acc2[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) { acc1[j] = 0.0f; acc2[j] = 0.0f; }
+        for (int b0 = 0; b0 < nb; b0 += tile_b) {
+            const int cur_b = (b0 + tile_b < nb) ? tile_b : (nb - b0);
+            if (!single_tile) stage_tile(b0, cur_b);
+            if (row < n_out) {
+                auto project = [&](const int8_t* qs, const half* dpl, float (&acc)[NCOLS]) {
+                    const uint4* w4 = reinterpret_cast<const uint4*>(qs + std::size_t(row) * n_in) + std::size_t(b0) * 2u;
+                    const half* dr = dpl + std::size_t(row) * nb + b0;
+                    for (int lb = lane; lb < cur_b; lb += TPR) {
+                        const uint4 a = __ldg(w4 + 2 * lb);
+                        const uint4 b = __ldg(w4 + 2 * lb + 1);
+                        const float dw = __half2float(__ldg(dr + lb));
+                        __half2 p0[NCOLS], p1[NCOLS];
+                        {
+                            __half2 w0, w1, w2, w3;
+                            q8_u32_to_h2(a.x, w0, w1);
+                            q8_u32_to_h2(a.y, w2, w3);
+                            const int u0 = swz_u4(lb, 0);
+#pragma unroll
+                            for (int j = 0; j < NCOLS; ++j) {
+                                const uint4 xv = sx_u4[std::size_t(j) * col_u4 + u0];
+                                __half2 s = __hmul2(w0, *reinterpret_cast<const __half2*>(&xv.x));
+                                s = __hfma2(w1, *reinterpret_cast<const __half2*>(&xv.y), s);
+                                s = __hfma2(w2, *reinterpret_cast<const __half2*>(&xv.z), s);
+                                p0[j] = __hfma2(w3, *reinterpret_cast<const __half2*>(&xv.w), s);
+                            }
+                        }
+                        {
+                            __half2 w0, w1, w2, w3;
+                            q8_u32_to_h2(a.z, w0, w1);
+                            q8_u32_to_h2(a.w, w2, w3);
+                            const int u1 = swz_u4(lb, 1);
+#pragma unroll
+                            for (int j = 0; j < NCOLS; ++j) {
+                                const uint4 xv = sx_u4[std::size_t(j) * col_u4 + u1];
+                                __half2 s = __hfma2(w0, *reinterpret_cast<const __half2*>(&xv.x), p0[j]);
+                                s = __hfma2(w1, *reinterpret_cast<const __half2*>(&xv.y), s);
+                                s = __hfma2(w2, *reinterpret_cast<const __half2*>(&xv.z), s);
+                                p0[j] = __hfma2(w3, *reinterpret_cast<const __half2*>(&xv.w), s);
+                            }
+                        }
+                        {
+                            __half2 w0, w1, w2, w3;
+                            q8_u32_to_h2(b.x, w0, w1);
+                            q8_u32_to_h2(b.y, w2, w3);
+                            const int u2 = swz_u4(lb, 2);
+#pragma unroll
+                            for (int j = 0; j < NCOLS; ++j) {
+                                const uint4 xv = sx_u4[std::size_t(j) * col_u4 + u2];
+                                __half2 s = __hmul2(w0, *reinterpret_cast<const __half2*>(&xv.x));
+                                s = __hfma2(w1, *reinterpret_cast<const __half2*>(&xv.y), s);
+                                s = __hfma2(w2, *reinterpret_cast<const __half2*>(&xv.z), s);
+                                p1[j] = __hfma2(w3, *reinterpret_cast<const __half2*>(&xv.w), s);
+                            }
+                        }
+                        {
+                            __half2 w0, w1, w2, w3;
+                            q8_u32_to_h2(b.z, w0, w1);
+                            q8_u32_to_h2(b.w, w2, w3);
+                            const int u3 = swz_u4(lb, 3);
+#pragma unroll
+                            for (int j = 0; j < NCOLS; ++j) {
+                                const uint4 xv = sx_u4[std::size_t(j) * col_u4 + u3];
+                                __half2 s = __hfma2(w0, *reinterpret_cast<const __half2*>(&xv.x), p1[j]);
+                                s = __hfma2(w1, *reinterpret_cast<const __half2*>(&xv.y), s);
+                                s = __hfma2(w2, *reinterpret_cast<const __half2*>(&xv.z), s);
+                                p1[j] = __hfma2(w3, *reinterpret_cast<const __half2*>(&xv.w), s);
+                            }
+                        }
+#pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) {
+                            const float2 pf = __half22float2(__hadd2(p0[j], p1[j]));
+                            acc[j] = fmaf(dw * sd[j * tile_b + lb], pf.x + pf.y, acc[j]);
+                        }
+                    }
+                };
+                project(qs1, dpl1, acc1);
+                project(qs2, dpl2, acc2);
+            }
+            if (!single_tile) __syncthreads();
+        }
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            float v1 = acc1[j], v2 = acc2[j];
+#pragma unroll
+            for (int o = TPR / 2; o > 0; o >>= 1) {
+                v1 += __shfl_xor_sync(0xffffffffu, v1, o, TPR);
+                v2 += __shfl_xor_sync(0xffffffffu, v2, o, TPR);
+            }
+            if (lane == 0 && row < n_out) {
+                y1[std::size_t(j) * n_out + row] = v1;
+                y2[std::size_t(j) * n_out + row] = v2;
+            }
+        }
+    }
+}
+
 template<int NCOLS, int TPR>
 __launch_bounds__(THREADS, 2)
 __global__ void kernel_hfma2_rl2(const int8_t* __restrict__ qs, const half* __restrict__ dpl, const Q81Block* __restrict__ x,
@@ -602,6 +746,43 @@ bool launch_cols(const int8_t* qs, const half* d, const Q81Block* x, float* y, i
     if (n_out <= 1024) return launch_one<NCOLS, 32>(qs, d, x, y, n_in, n_out, s);
     else if (n_in >= 1024) return launch_one<NCOLS, 16>(qs, d, x, y, n_in, n_out, s);
     else return launch_one<NCOLS, 8>(qs, d, x, y, n_in, n_out, s);
+}
+
+template<int NCOLS, int TPR>
+bool launch_pair_one(const int8_t* qs1, const half* d1, const int8_t* qs2, const half* d2, const Q81Block* x,
+                     float* y1, float* y2, int n_in, int n_out, cudaStream_t s) {
+    const int nb = n_in / 32;
+    const int tb = tile_b_for(nb, NCOLS, TPR);
+    const std::size_t smem = smem_bytes_tiled(NCOLS, tb);
+    if (smem > MAX_SMEM || !hfma2_on()) return false;
+    constexpr int RPB = THREADS / TPR;
+    const int groups = (n_out + RPB - 1) / RPB;
+    const int grid = (nb <= tb) ? (std::min)(groups, sm_count() * blocks_per_sm()) : groups;
+    kernel_hfma2_pair<NCOLS, TPR><<<unsigned(grid), THREADS, smem, s>>>(qs1, d1, qs2, d2, x, y1, y2, n_in, n_out, tb);
+    return true;
+}
+
+template<int NCOLS>
+bool launch_pair_cols(const int8_t* qs1, const half* d1, const int8_t* qs2, const half* d2, const Q81Block* x,
+                      float* y1, float* y2, int n_in, int n_out, cudaStream_t s) {
+    if (n_out <= 1024) return launch_pair_one<NCOLS, 32>(qs1, d1, qs2, d2, x, y1, y2, n_in, n_out, s);
+    else if (n_in >= 1024) return launch_pair_one<NCOLS, 16>(qs1, d1, qs2, d2, x, y1, y2, n_in, n_out, s);
+    else return launch_pair_one<NCOLS, 8>(qs1, d1, qs2, d2, x, y1, y2, n_in, n_out, s);
+}
+
+inline bool launch_pair(const int8_t* qs1, const half* d1, const int8_t* qs2, const half* d2, const Q81Block* x,
+                        float* y1, float* y2, int n_in, int n_out, int ncols, cudaStream_t s) {
+    if (n_in % 32 != 0 || n_in < 128 || ncols < 2 || ncols > MAX_COLS || !qs1 || !d1 || !qs2 || !d2 || !x || !y1 || !y2)
+        return false;
+    switch (ncols) {
+        case 2: return launch_pair_cols<2>(qs1, d1, qs2, d2, x, y1, y2, n_in, n_out, s);
+        case 3: return launch_pair_cols<3>(qs1, d1, qs2, d2, x, y1, y2, n_in, n_out, s);
+        case 4: return launch_pair_cols<4>(qs1, d1, qs2, d2, x, y1, y2, n_in, n_out, s);
+        case 5: return launch_pair_cols<5>(qs1, d1, qs2, d2, x, y1, y2, n_in, n_out, s);
+        case 6: return launch_pair_cols<6>(qs1, d1, qs2, d2, x, y1, y2, n_in, n_out, s);
+        case 7: return launch_pair_cols<7>(qs1, d1, qs2, d2, x, y1, y2, n_in, n_out, s);
+        default: return launch_pair_cols<8>(qs1, d1, qs2, d2, x, y1, y2, n_in, n_out, s);
+    }
 }
 
 inline bool launch(const int8_t* qs, const half* d, const Q81Block* x, float* y, int n_in, int n_out, int ncols,
