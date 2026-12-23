@@ -3,7 +3,7 @@
   "date": "2026-12-22",
   "previous": "../2026-12-21-terra-p100-qwen4-1m/results.json",
   "base": "Niko1221/Strata v0.2.25 (commit 781d7d5) + P100-Strata-Special-Kernels + terra 2026-12-21/22 patches",
-  "binary_md5": "02b7d235a766a4eb97854bd2f9047b18",
+  "binary_md5": "83476de2e8ff1068c11c21d312d0c9ac",
   "hardware": {
     "gpu": "Tesla P100-PCIE-16GB (GP100, sm_60, 56 SMs, 16 GB HBM2, 1328 MHz SM / 715 MHz HBM)",
     "cpu": "Intel Xeon E5-2673 v4 20C/40T",
@@ -118,7 +118,8 @@
     "P100 batch small-expert grouping DGROUP 8 -> 4 (slight medium-prefill gain; neutral at 25k)",
     "Corrected HC sm_60 f16img path (P1), PLE BF16 HFMA2 allowlist N=8192/K=2048, DM16 FP16 expert output",
     "SwiGLU / kernels / QSA merge fast division; defer_shared overlap; p100g scratch safety; PinnedUpload pageable fallback fix (blocking copy)",
-    "SELECT_LONG_AT=65536, SELECT_HFMA2_NB=64, P100_DM16=1"
+    "SELECT_LONG_AT=65536, SELECT_HFMA2_NB=64, P100_DM16=1",
+    "Fused resident hit-plan + doorbell publish kernel (plan+bell 1.33 -> 1.23 ms/window in profile); QSA h2 scorer threshold reach>8192 (no short overhead); final binary 83476de2e8ff1068c11c21d312d0c9ac"
   ],
   "quality_2026_12_22": {
     "math": "Four",

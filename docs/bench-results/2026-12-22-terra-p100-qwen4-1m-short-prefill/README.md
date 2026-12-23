@@ -1,7 +1,7 @@
 # Terra P100 — Qwen4-35B-A3B, 2026-12-22 update (THP + CPU share + QSA half scorer)
 
 Single Tesla P100-PCIE-16GB, sm_60, 16 GB, 1M context intact (`--max-context 1048576`).
-Deployed binary reference md5: `02b7d235a766a4eb97854bd2f9047b18`.
+Deployed binary reference md5: `83476de2e8ff1068c11c21d312d0c9ac`.
 
 Supersedes [`../2026-12-21-terra-p100-qwen4-1m/results.json`](../2026-12-21-terra-p100-qwen4-1m/results.json).
 
@@ -41,6 +41,7 @@ live UI bursts **230–350 tok/s** on high draft-acceptance thinking/tool output
 - **DGROUP 8 → 4** for P100 small-expert grouped batch (slight medium-prefill gain,
   neutral at 25k).
 - **PinnedUpload** pageable fallback now uses a blocking copy (correctness/robustness).
+- **Fused resident hit-plan + doorbell publish** (plan+bell 1.33 → 1.23 ms/window profile).
 - Prior kept: corrected HC f16img P1, PLE allowlist (N=8192/K=2048), DM16, SwiGLU/QSA
   fast division, defer_shared, p100g scratch safety, top-k PER ladder, NB64 scorer.
 

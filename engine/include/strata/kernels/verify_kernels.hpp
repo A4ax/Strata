@@ -146,6 +146,13 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream);
+/// Fused `resident_hits_plan` + `doorbell_publish_res` for the fast indexed hit-plan path (single GPU / CPU pool).
+/// Returns true when the fused kernel ran (and the doorbell was published); false when the caller must run the two
+/// separate calls (fast path not eligible or a different publish path is needed).
+bool resident_hits_plan_doorbell(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                                 const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                                 int32_t* plan, long long capx, const float* x, int64_t n_x, float* x_out,
+                                 int32_t* ids_out, uint32_t* seq, void* stream);
 /// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
 void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
                             const float* R_src, int64_t R_stride, const int32_t* row_dev,

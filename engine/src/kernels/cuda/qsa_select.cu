@@ -941,7 +941,7 @@ static bool qsa_scores_hfma2_h2(const float* pooled, const float* q_idx, const i
     (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out; (void) st; (void) nbt;
     return false;
 #else
-    if (nq <= 0 || reach <= 0 || nbt != 64) return false;
+    if (nq <= 0 || reach <= 8192 || nbt != 64) return false;
     struct Buf { __half2* q = nullptr; __half2* p = nullptr; size_t qn = 0, pn = 0; };
     static Buf bufs[64];
     static std::mutex mu;

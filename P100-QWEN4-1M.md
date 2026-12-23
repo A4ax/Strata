@@ -116,7 +116,7 @@ The builder image is `deploy/p100-qwen4-1m/Dockerfile.builder` (`qwen4-p100:buil
 and the runtime image is `deploy/p100-qwen4-1m/Dockerfile` (`qwen4-p100:12.4`). The
 builder image needs a recent CMake (4.5.1 was used; Ubuntu 22.04's 3.22 is too old) -
 install newer CMake in the builder or set `CMAKE_BIN` to e.g. the pip-installed
-`cmake`. Deployed binary reference: md5 `02b7d235a766a4eb97854bd2f9047b18` (128 MB).
+`cmake`. Deployed binary reference: md5 `83476de2e8ff1068c11c21d312d0c9ac` (128 MB).
 
 ## Run
 
@@ -260,6 +260,7 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
     (`STRATA_DF2_ADAPT`, off by default after prose/code regression).
   - P100 batch small-expert grouping DGROUP 8 → 4 (slight medium-prefill gain,
     neutral at 25k); `PinnedUpload` pageable fallback now uses a blocking copy.
+  - Fused resident hit-plan + doorbell publish kernel (plan+bell 1.33 → 1.23 ms/window); QSA h2 scorer only for reach > 8,192 blocks.
   - `STRATA_ADAPT_OVERLAP=1`, KQ NCM=1/2, GR_Q8_PERSIST=1, GR_Q8_SM60=12,
     Q6_PACKED=1, B6_F16=head, custom sm60 fused HC upmix, draft-conf 0.55 and L3
     prefetch=1 were tested and reverted/no clear win (or regression); NCM=1 caused an

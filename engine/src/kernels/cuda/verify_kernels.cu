@@ -1941,6 +1941,85 @@ __global__ void __launch_bounds__(256) resident_plan_indexed_kernel(
     if (tid == 0 && skip) *skip = ring;
 }
 
+
+// Fused partial hit plan + doorbell publish (fast indexed path, single GPU / CPU pool).  The plan arithmetic and ordering
+// are `resident_plan_indexed_kernel<true>`'s; the doorbell copies ids (and x on any miss) to the mapped host buffers
+// and increments the sequence as `doorbell_publish_res_kernel` does, in one kernel instead of two.
+__global__ void __launch_bounds__(256) resident_hits_plan_doorbell_kernel(
+        const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+        int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+        long long blob, int32_t* __restrict__ pl, long long capx, const float* __restrict__ x, int64_t n_x,
+        float* __restrict__ x_out, int32_t* __restrict__ ids_out, uint32_t* __restrict__ seq, int mode) {
+    __shared__ uint32_t mask[256][40];
+    __shared__ int first[256], count[256], offset[256], bad;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 256 * 40; i += 256) mask[i / 40][i % 40] = 0;
+    first[tid] = 0x7fffffff;
+    if (tid == 0) bad = 0;
+    __syncthreads();
+    for (int i = tid; i < n; i += 256) {
+        const int e = ids[i];
+        const int slot = e >= 0 && e < n_expert ? res[e] : -1;
+        if (slot >= 0) {
+            atomicMin(&first[e], i);
+            atomicOr(&mask[e][i >> 5], 1u << (i & 31));
+        } else {
+            atomicOr(&bad, 1);
+        }
+    }
+    __syncthreads();
+    int c = 0;
+    const int nw = (n + 31) >> 5;
+    for (int w = 0; w < nw; ++w) c += __popc(mask[tid][w]);
+    count[tid] = c;
+    __syncthreads();
+    int g = 0, off = 0;
+    if (c) for (int e = 0; e < n_expert; ++e) {
+        const int other = count[e];
+        const bool before = other && (mode == 2 ?
+            (other > c || (other == c && first[e] < first[tid])) : first[e] < first[tid]);
+        if (before) { ++g; off += other; }
+    }
+    offset[tid] = off;
+    __syncthreads();
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    auto* ptr = reinterpret_cast<unsigned long long*>(pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    if (c) {
+        const int slot = res[tid];
+        ptr[g] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[g] = off;
+    }
+    if (tid == 0) {
+        int groups = 0, entries = 0;
+        for (int e = 0; e < n_expert; ++e) { groups += count[e] != 0; entries += count[e]; }
+        start[groups] = entries; start2[0] = entries;
+        pl[0] = groups; pl[1] = entries; pl[2] = 0;
+    }
+    for (int i = tid; i < n; i += 256) {
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert || res[e] < 0) continue;
+        const int word = i >> 5, bit = i & 31;
+        int rank = __popc(mask[e][word] & ((1u << bit) - 1u));
+        for (int w = 0; w < word; ++w) rank += __popc(mask[e][w]);
+        const int pos = offset[e] + rank;
+        dst[pos] = i; tok[pos] = i / k;
+    }
+    for (int i = tid; i < n; i += 256) ids_out[i] = ids[i];
+    const bool miss = bad != 0;
+    if (miss) for (int64_t i = tid; i < n_x; i += 256) x_out[i] = x[i];
+    __threadfence();
+    if (miss || tid < n) __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        volatile uint32_t* q = seq;
+        *q = *q + 1u;
+    }
+}
+
 inline int resident_plan_fast_mode() {
     const char* value = std::getenv("STRATA_RESIDENT_PLAN_FAST");
     return value && value[0] == '1' && !value[1] ? 1 : value && value[0] == '2' && !value[1] ? 2 : 0;
@@ -2018,6 +2097,24 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
             ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
     }
     check("resident_hits_plan");
+}
+
+bool resident_hits_plan_doorbell(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                                 const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                                 int32_t* plan, long long capx, const float* x, int64_t n_x, float* x_out,
+                                 int32_t* ids_out, uint32_t* seq, void* stream) {
+#if defined(__HIPCC__)
+    (void) ids; (void) n_entries; (void) k; (void) res_layer; (void) n_expert; (void) cache_base; (void) slot_off;
+    (void) blob; (void) plan; (void) capx; (void) x; (void) n_x; (void) x_out; (void) ids_out; (void) seq; (void) stream;
+    return false;
+#else
+    const int fast = resident_plan_fast_mode();
+    if (fast == 0 || n_expert > 256 || n_entries > 1280 || !seq || !ids_out || (x_out == nullptr && n_x > 0)) return false;
+    resident_hits_plan_doorbell_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, x, n_x, x_out, ids_out, seq, fast);
+    check("resident_hits_plan_doorbell");
+    return true;
+#endif
 }
 
 #if !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
