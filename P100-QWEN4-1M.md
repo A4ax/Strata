@@ -10,18 +10,21 @@ not upstream Strata.
 
 | Prompt tokens | Time | Speed |
 | ---: | ---: | ---: |
-| 833 | 1.109 s | **751 tok/s** |
-| 1,660 | 1.616 s | **1,028 tok/s** |
-| 1,955 | 1.717 s | **1,138 tok/s** |
-| 4,220 | 3.096 s | **1,363 tok/s** |
-| 6,639 | 4.379 s | **1,516 tok/s** |
-| 8,832 | 5.770 s | **1,531 tok/s** |
-| 12,848 | 7.893 s | **1,628 tok/s** |
-| 25,743 | 14.805 s | **1,739 tok/s** |
+| 1,642 | 1.583 s | **1,037 tok/s** |
+| 1,684 | 1.612 s | **1,044 tok/s** |
+| 3,676 | 2.746 s | **1,339 tok/s** |
+| 5,421 | 3.696 s | **1,467 tok/s** |
+| 6,204 | 4.079 s | **1,521 tok/s** |
+| 6,639 | 4.379 s | **1,516 tok/s** (earlier run) |
+| 7,414 | 5.006 s | **1,481 tok/s** (another run 7,434 → 1,529) |
+| 10,531 | 6.699 s | **1,572 tok/s** |
+| 25,727 | 14.653 s | **1,756 tok/s** |
+| 25,843 | 14.670 s | **1,762 tok/s** |
 
-Compared with the 2026-12-21 configuration: 1.6k **~797 -> ~1,030 tok/s**,
-3.7k **~1,179 -> ~1,330 tok/s**, 6.6k **~1,395 -> 1,516 tok/s**, and 12k+
-**1,628–1,739 tok/s**.
+Compared with the 2026-12-21 configuration: 1.6k **~797 → ~1,037–1,044 tok/s**,
+3.7k **~1,179 → ~1,339 tok/s**, 6.6k **~1,395 → ~1,516–1,521 tok/s**, and 25k+
+**~1,756–1,769 tok/s**. Transparent huge pages and the CPU prefill share both help
+the short/medium range; THP especially helps decode CPU expert misses.
 
 ### Long-context reference (2026-12-21; long path unchanged)
 
@@ -37,8 +40,8 @@ Compared with the 2026-12-21 configuration: 1.6k **~797 -> ~1,030 tok/s**,
 | Paseo agent, first message | 30,215 (19,227 reused + 10,988 read) | read 7.7 s = **1,426.9 tok/s** on new tokens; 149 out @ 82.4 tok/s |
 | Paseo agent, next turn | 51,666 (31,460 reused + 20,206 read) | read 12.99 s = **1,555.4 tok/s**; 755 out @ 120.9 tok/s |
 
-**Decode:** benchmark harness shows **~106–121 tok/s** on prose/code and
-**~161–171 tok/s** on high-reasoning prompts (DFlash2, spec 8, draft-conf 0.45).
+**Decode:** benchmark harness shows **~109–122 tok/s** on prose/code and
+**~151–177 tok/s** on high-reasoning prompts (DFlash2, spec 8, draft-conf 0.45).
 Live UI bursts reach **230–350 tok/s** on high draft-acceptance thinking/tool output.
 Decode is stochastic because acceptance changes with the text and GPU temperature.
 
@@ -113,7 +116,7 @@ The builder image is `deploy/p100-qwen4-1m/Dockerfile.builder` (`qwen4-p100:buil
 and the runtime image is `deploy/p100-qwen4-1m/Dockerfile` (`qwen4-p100:12.4`). The
 builder image needs a recent CMake (4.5.1 was used; Ubuntu 22.04's 3.22 is too old) -
 install newer CMake in the builder or set `CMAKE_BIN` to e.g. the pip-installed
-`cmake`. Deployed binary reference: md5 `eacfae02eadca1de64712ba959bbbe26` (128 MB).
+`cmake`. Deployed binary reference: md5 `02b7d235a766a4eb97854bd2f9047b18` (128 MB).
 
 ## Run
 
@@ -147,7 +150,7 @@ Key config flags: `--prefill auto:32768 --max-context 1048576 --kv int8 --kv-res
 --conversation-cache-min-tokens 1024 --vision --prompt-cache-every 2048 --prompt-cache 8
 --aux-cpus auto`.
 
-The 68 environment switches are part of the result; the exact set is in
+The 67 environment switches are part of the result; the exact set is in
 `deploy/p100-qwen4-1m/qwen4-35b-q4kxl.docker.json.template` (and in the rendered
 config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
 (auto), with `CPU_SHARE_MAX=8192`, `CPU_SHARE_NT=192`, and `STREAM_MIN=8192`:
@@ -155,7 +158,6 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
 ```json
 {
   "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-  "STRATA_NO_ARENA_THP": "1",
   "STRATA_EXCHANGE_ROTATE": "1",
   "STRATA_DENSE_F32": "1",
   "STRATA_KQ_DENSE_SM60": "1",
@@ -166,7 +168,6 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
   "STRATA_DF2_LOOKUP_SKIP": "8",
   "STRATA_GR_Q8_SM60": "13",
   "STRATA_HGEMM_SM60": "3",
-  "STRATA_ATTN_SM60_HFMA2": "1",
   "STRATA_PATTN_SM60": "0",
   "STRATA_SELECT_SIMT": "3",
   "STRATA_SELECT_LONG": "1",
@@ -196,6 +197,7 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
   "STRATA_PF_FUSE_INJECT": "1",
   "STRATA_PF_SG_DOT": "1",
   "STRATA_GDN_CONVL2": "1",
+  "STRATA_ATTN_SM60_HFMA2": "1",
   "STRATA_Q8_INPLACE": "1",
   "STRATA_Q8_INPLACE_MIN_OUT": "128",
   "STRATA_L3_PF": "0",
@@ -247,8 +249,21 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
     verified quality; `defer_shared` overlap; p100g scratch safety; DM16 FP16 expert
     output (`STRATA_P100_DM16=1`); PLE BF16 HFMA2 allowlist broadened; SwiGLU and
     kernels fast division.
-  - `STRATA_ADAPT_OVERLAP=1`, KQ NCM=1/2, draft-conf 0.55 and L3 prefetch=1 were
-    tested and reverted/no clear win; NCM=1 caused an illegal memory access.
+  - Transparent huge pages for the pinned 19.92 GiB expert arena (`STRATA_NO_ARENA_THP`
+    unset; 20.9 GiB AnonHugePages): decode CPU-expert host time roughly halved in
+    profile (2.24 → 1.22 ms/window on the same test) and decode wall improved.
+  - QSA HFMA2 scorer now preconverts pooled keys and queries to half2 once per call
+    (bit-identical scores; select 1022 → 972 ms at 59k); top-k PER ladder extended with
+    `<16>/<24>/<32>` buckets; F6 shift UB fixed.
+  - DFlash2 width-aware block capture (`B = ndraft + 1`, optional
+    `STRATA_DF2_BLOCK_ROWS`; default 8) and gated adaptive confidence policy
+    (`STRATA_DF2_ADAPT`, off by default after prose/code regression).
+  - P100 batch small-expert grouping DGROUP 8 → 4 (slight medium-prefill gain,
+    neutral at 25k); `PinnedUpload` pageable fallback now uses a blocking copy.
+  - `STRATA_ADAPT_OVERLAP=1`, KQ NCM=1/2, GR_Q8_PERSIST=1, GR_Q8_SM60=12,
+    Q6_PACKED=1, B6_F16=head, custom sm60 fused HC upmix, draft-conf 0.55 and L3
+    prefetch=1 were tested and reverted/no clear win (or regression); NCM=1 caused an
+    illegal memory access.
 - Rejected/experimental code is still in the tree behind disabled switches (for
   example `STRATA_P100_HC_UPMIX=0`, `STRATA_P100_MOE_HFMA2` prototype, unused HC
   modes 14/15). Do not enable them; mode 15 produced non-finite logits. The fused
@@ -261,10 +276,10 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
 
 - One machine, one P100, one prompt distribution: prefill varies with prompt text,
   routing and KV/context length; decode varies strongly with draft acceptance.
-- Tiny prompts are PCIe/all-expert bound on 16 GB (see above): 833 tokens ≈ 751 tok/s,
-  1.7k ≈ 1,030 tok/s, 4.2k ≈ 1,363 tok/s. 6–9k ≈ 1,516–1,531 tok/s; 12k+ ≈
-  1,628–1,739 tok/s. Long contexts 1M-class drop to ~1.0k tok/s because QSA block
-  scoring scales with context.
+- Tiny prompts are PCIe/all-expert bound on 16 GB (see above): 1.6k ≈ 1,030–1,044 tok/s,
+  3.7k ≈ 1,339 tok/s, 6.5k ≈ 1,467–1,521 tok/s, 9k ≈ 1,481–1,529 tok/s, 10.5k ≈
+  1,572 tok/s, 25k+ ≈ 1,756–1,769 tok/s. Long contexts 1M-class drop to ~1.0k tok/s
+  because QSA block scoring scales quadratically with context.
 - RAM matters: the ~20 GiB experts + 21.76 GB Engram table + KV/files must fit.
   Insufficient RAM or a different GPU/arch will change speeds (sm_60 switches are
   no-ops on other GPUs).

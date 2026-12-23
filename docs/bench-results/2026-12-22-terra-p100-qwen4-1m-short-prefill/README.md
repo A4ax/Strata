@@ -1,55 +1,59 @@
-# Terra P100 — Qwen4-35B-A3B, 2026-12-22 update (CPU-share short/medium prefill)
+# Terra P100 — Qwen4-35B-A3B, 2026-12-22 update (THP + CPU share + QSA half scorer)
 
 Single Tesla P100-PCIE-16GB, sm_60, 16 GB, 1M context intact (`--max-context 1048576`).
-Deployed binary reference md5: `eacfae02eadca1de64712ba959bbbe26`.
+Deployed binary reference md5: `02b7d235a766a4eb97854bd2f9047b18`.
 
-This supersedes the prefill/decode tables in
-[`../2026-12-21-terra-p100-qwen4-1m/results.json`](../2026-12-21-terra-p100-qwen4-1m/results.json).
-Config changes are in `deploy/p100-qwen4-1m/qwen4-35b-q4kxl.docker.json.template`.
+Supersedes [`../2026-12-21-terra-p100-qwen4-1m/results.json`](../2026-12-21-terra-p100-qwen4-1m/results.json).
 
 ## Fresh-prompt prefill
 
 | Prompt tokens | Time | Speed |
 | ---: | ---: | ---: |
-| 833 | 1.109 s | **751 tok/s** |
-| 1,660 | 1.616 s | **1,028 tok/s** |
-| 1,955 | 1.717 s | **1,138 tok/s** |
-| 4,220 | 3.096 s | **1,363 tok/s** |
-| 6,639 | 4.379 s | **1,516 tok/s** |
-| 8,832 | 5.770 s | **1,531 tok/s** |
-| 12,848 | 7.893 s | **1,628 tok/s** |
-| 25,743 | 14.805 s | **1,739 tok/s** |
+| 1,642 | 1.583 s | **1,037 tok/s** |
+| 3,676 | 2.746 s | **1,339 tok/s** |
+| 5,421 | 3.696 s | **1,467 tok/s** |
+| 6,204 | 4.079 s | **1,521 tok/s** |
+| 7,414 | 5.006 s | **1,481 tok/s** (another run 7,434 → 1,529) |
+| 10,531 | 6.699 s | **1,572 tok/s** |
+| 25,727 | 14.653 s | **1,756 tok/s** |
+| 25,843 | 14.670 s | **1,762 tok/s** |
 
-Long-context reference: 25,499-token needle **1,759 tok/s**, 62,581-token needle
-**1,686 tok/s**; the 1,019,270-token served request reads new tokens at **991 tok/s**
-and generated at **151 tok/s** (2026-12-21, long path unchanged).
-
-## Why short prompts are below 1,600 tok/s
-
-At 400+ tokens nearly every one of the 256 experts per layer is routed to. Only about
-half of the experts fit in the 16 GB card; roughly **9.6 GB of non-resident experts**
-must cross PCIe on every prompt, a **~0.8 s floor** before dequant/GEMM. The CPU
-prefill share takes part of that pass on the idle Xeon and lifted short/medium
-prefill by 10–30% (e.g. 1.6k: ~797 -> ~1,030 tok/s; 3.7k: ~1,179 -> ~1,330 tok/s),
-but cannot remove the transfer floor. Stable 1,600–1,750 tok/s starts around 12k
-tokens.
+Long-context reference: 25k needle **1,769 tok/s**; 62,581-token needle **1,686 tok/s**;
+1,019,270-token served request read at **991 tok/s** (2026-12-21).
 
 ## Decode
 
-Benchmark harness: prose/code **106–121 tok/s**, high-reasoning **161–171 tok/s**.
-Live UI bursts during high draft-acceptance thinking/tool output are **230–350 tok/s**
-(spec 8, draft-conf 0.45). Decode varies with acceptance and GPU temperature.
+Benchmark harness: prose/code **109–122 tok/s**, high-reasoning **151–177 tok/s**;
+live UI bursts **230–350 tok/s** on high draft-acceptance thinking/tool output.
 
-## Quality checks after changes
+## Changes in this update
 
-Math `Four`, logic `Yes`, bat/ball `$0.05`, capital `Tokyo`, `is_prime` correct,
-JSON correct inside a Markdown fence with extra commentary. Needles: 1,648-token
-prompt contains `BLUE-FALCON-7492`; 3,919 exact `SILVER-ORBIT-8831`; 25,525 exact
-`BLUE-FALCON-7492`; 62,581 exact `SILVER-ORBIT-8831`.
+- **THP for the 19.92 GiB pinned expert arena** (`STRATA_NO_ARENA_THP` unset): 20.9 GiB
+  AnonHugePages; decode CPU-miss host time roughly halved in profile (e.g. CPU expert
+  time 2.24 → 1.22 ms/window on the same test prompt) and decode wall improved.
+- **CPU prefill share** enabled for staged chunks (auto; MAX=8192, NT=192,
+  STREAM_MIN=8192); `half_moe_ok` gate fixed. Short/medium prefill +10–30%.
+- **QSA HFMA2 scorer half2 preconversion** (pooled keys + queries converted once per
+  call, bit-identical scores; select 1022 → 972 ms at 59k).
+- **QSA top-k PER buckets** extended (`<16>/<24>/<32>`); F6 UB shift fixed.
+- **DFlash2 width-aware block** (`B = ndraft + 1`, optional `STRATA_DF2_BLOCK_ROWS`)
+  and gated adaptive window policy (`STRATA_DF2_ADAPT`, off by default).
+- **DGROUP 8 → 4** for P100 small-expert grouped batch (slight medium-prefill gain,
+  neutral at 25k).
+- **PinnedUpload** pageable fallback now uses a blocking copy (correctness/robustness).
+- Prior kept: corrected HC f16img P1, PLE allowlist (N=8192/K=2048), DM16, SwiGLU/QSA
+  fast division, defer_shared, p100g scratch safety, top-k PER ladder, NB64 scorer.
 
-## Rejected experiments
+## Quality checks
 
-- `STRATA_KQ_SM60_NCM=1`: illegal memory access in verify layer 1; `NCM=2`: no clear win.
-- `STRATA_ADAPT_OVERLAP=1` (with lag 1/nowait 0, device plan/hits off): no clear decode gain.
-- `--draft-conf 0.55` plus `STRATA_L3_PF=1`: decode regression.
-- Fused MoE v2 remains gated off (slower than active cuBLAS path).
+Math `Four`, logic `Yes`, bat/ball `$0.05`, capital `Tokyo`, `is_prime` correct.
+Needles: 25,833-token prompt → exact `AMBER-COMET-9917`; 25,825-token → exact
+`IRON-MEADOW-6621`; 25,525-token → exact `BLUE-FALCON-7492`; 62,581 → exact
+`SILVER-ORBIT-8831`.
+
+## Rejected / reverted
+
+Q6_PACKED (+398 MiB, no clear gain), GR_Q8_PERSIST (decode regression), GR_Q8_SM60=12
+(no gain vs 13), B6_F16=head (no gain), custom sm60 fused HC upmix (slower than
+cuBLAS+mix), NCM=1 (illegal access), NCM=2, ADAPT_OVERLAP, draft-conf 0.55+L3_PF=1,
+and the aggressive adaptive DFlash2 policy (prose/code regression; now off by default).

@@ -1500,7 +1500,7 @@ struct PinnedUpload {
     }
     bool upload(void* dst, const int32_t* src, size_t count, cudaStream_t s) {
         const size_t bytes = count * sizeof(int32_t);
-        if (!p || count > n) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
+        if (!p || count > n) return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
         if (cudaEventSynchronize(ev) != cudaSuccess) return false;   // the previous upload is out of the buffer
         std::memcpy(p, src, bytes);
         return cudaMemcpyAsync(dst, p, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess && cudaEventRecord(ev, s) == cudaSuccess;
@@ -7835,7 +7835,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     }
                                     moe_half_dm = true;
                                 }
-                                constexpr size_t DGROUP = 8;
+                                constexpr size_t DGROUP = 4;
                                 for (size_t b0 = 0; b0 < small.size(); b0 += DGROUP) {
                                     const size_t bn = std::min<size_t>(DGROUP, small.size() - b0);
                                     const uint8_t* blobs[8] = {};

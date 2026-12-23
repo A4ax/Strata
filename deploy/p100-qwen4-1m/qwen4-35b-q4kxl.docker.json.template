@@ -97,7 +97,6 @@
   "tool_call_recovery": true,
   "env": {
     "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-    "STRATA_NO_ARENA_THP": "1",
     "STRATA_EXCHANGE_ROTATE": "1",
     "STRATA_DENSE_F32": "1",
     "STRATA_KQ_DENSE_SM60": "1",

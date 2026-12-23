@@ -26,9 +26,9 @@
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
 > **Community P100 report — Qwen4-35B-A3B on ONE Tesla P100-PCIE-16GB (16 GB, sm_60):**
-> **1,628–1,739 tok/s prefill** on 12k–25k fresh prompts (25,743 tokens = **1,739 tok/s**; 6–9k = 1,516–1,531 tok/s), **~106–121 tok/s prose/code decode** and **~161–171 tok/s reasoning** (230–350 tok/s live UI bursts on high draft acceptance),
+> **1,756–1,769 tok/s prefill** on 25k fresh prompts (6–9k = 1,467–1,529 tok/s), **~109–122 tok/s prose/code decode** and **~151–177 tok/s reasoning** (230–350 tok/s live UI bursts on high draft acceptance),
 > and the **full 1M context window intact** (`--max-context 1048576`; a 1,019,270-token request was served).
-> Short prompts are PCIe/all-expert bound on 16 GB: 833 tokens ≈ 751 tok/s, 1.7k ≈ 1,028 tok/s, 4.2k ≈ 1,363 tok/s.
+> Short prompts are PCIe/all-expert bound on 16 GB: 1.6k ≈ 1,040 tok/s, 3.7k ≈ 1,339 tok/s, 6.2k ≈ 1,521 tok/s.
 > This is one P100 card only — no tensor cores, no DP4A, 62 GiB RAM. See [config, build, numbers and caveats](P100-QWEN4-1M.md).
 
 ## Models
@@ -172,7 +172,7 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 | **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
 | **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
 | **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
-| **NVIDIA Tesla P100 16 GB · ONE card (sm_60, community patchset)** | [Qwen4-35B-A3B at 1M context: 1,628–1,739 tok/s prefill on 12k–25k prompts, ~106–171 tok/s decode](P100-QWEN4-1M.md) |
+| **NVIDIA Tesla P100 16 GB · ONE card (sm_60, community patchset)** | [Qwen4-35B-A3B at 1M context: 1,756–1,769 tok/s prefill on 25k prompts, ~109–177 tok/s decode](P100-QWEN4-1M.md) |
 
 <a id="using-it"></a>
 

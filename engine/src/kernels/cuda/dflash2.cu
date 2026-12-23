@@ -190,7 +190,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
                                                        const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr,
-                                                       int n_kv, int gqa) {
+                                                       int n_kv, int gqa, int rows) {
     __shared__ __align__(16) float Qs[32 * AS];
     __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
     __shared__ __align__(16) float Ps[32 * PS];
@@ -206,7 +206,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
     const int nctx = s - lo;
-    const int nkeys = nctx + kDf2Rows;
+    const int nkeys = nctx + rows;
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * n_qgroups + qg_blk) * 32) * 130;
@@ -380,7 +380,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part,
     const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr,
-    int n_kv, int gqa) {
+    int n_kv, int gqa, int rows) {
 #if STRATA_DF2_WMMA_GFX11
     __shared__ __align__(16) _Float16 Qs[32 * AS_H];
     __shared__ __align__(16) union {
@@ -402,7 +402,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
     const int nctx = s - lo;
-    const int nkeys = nctx + kDf2Rows;
+    const int nkeys = nctx + rows;
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * n_qgroups + qg_blk) * 32) * 130;
@@ -600,7 +600,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
     const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr,
-    int n_kv, int gqa) {
+    int n_kv, int gqa, int rows) {
 #if STRATA_DF2_TC_SM80
     __shared__ __align__(16) uint16_t Qs[32 * AS16];        // 8,704 B
     __shared__ __align__(16) union {
@@ -627,7 +627,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
     const int nctx = s - lo;
-    const int nkeys = nctx + kDf2Rows;
+    const int nkeys = nctx + rows;
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * n_qgroups + qg_blk) * 32) * 130;
@@ -2010,12 +2010,12 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
-                   int n_kv, int gqa) {
+                   int n_kv, int gqa, int rows) {
     if (n_kv < 1 || gqa < 4 || (gqa % 4) != 0) throw std::invalid_argument("df2_attention: unsupported head geometry");
     const int n_qgroups = n_kv * (gqa / 4);
 #if defined(__HIP_PLATFORM_AMD__)
     if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
-        attn_part_wmma_gfx11_kernel<<<dim3(n_qgroups, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, n_kv, gqa);
+        attn_part_wmma_gfx11_kernel<<<dim3(n_qgroups, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, n_kv, gqa, rows);
         check("attn_part_wmma_gfx11");
     } else
 #elif !defined(__HIPCC__)
@@ -2030,12 +2030,12 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         return major >= 8;
     }();
     if (tc_ok) {
-        attn_part_tc_kernel<<<dim3(n_qgroups, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, n_kv, gqa);
+        attn_part_tc_kernel<<<dim3(n_qgroups, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, n_kv, gqa, rows);
         check("attn_part_tc");
     } else
 #endif
     {
-        attn_part_kernel<<<dim3(n_qgroups, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, n_kv, gqa);
+        attn_part_kernel<<<dim3(n_qgroups, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, n_kv, gqa, rows);
         check("attn_part");
     }
     attn_merge_kernel<<<n_qgroups * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, n_qgroups);

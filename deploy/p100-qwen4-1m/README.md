@@ -145,7 +145,7 @@ First start loads the model + fills the expert cache (a few minutes). Expect:
 
 | File | Purpose |
 | --- | --- |
-| `qwen4-35b-q4kxl.docker.json.template` | exact engine config with placeholders (68 env vars, 1M ctx, int8 KV, CPU prefill share auto with MAX=8192/NT=192/STREAM_MIN=8192) |
+| `qwen4-35b-q4kxl.docker.json.template` | exact engine config with placeholders (67 env vars, 1M ctx, int8 KV, CPU prefill share auto with MAX=8192/NT=192/STREAM_MIN=8192, THP for the expert arena (STRATA_NO_ARENA_THP unset)) |
 | `render_config.py` | fills the placeholders for your paths/key |
 | `docker-compose.yml` | P100-pinned Compose service |
 | `Dockerfile` / `Dockerfile.builder` | CUDA 12.4 runtime / builder images |

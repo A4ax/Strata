@@ -22155,6 +22155,8 @@ int main(int argc, char** argv) {
             int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
             int64_t t2_rej[8] = {}, t2_hit[8] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
             int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
+            static const bool df2_adapt_on = [] { const char* e = std::getenv("STRATA_DF2_ADAPT"); return e && e[0] != 0; }();
+            double df2_acc_ema = 0.72, df2_adapt_conf = o.draft_conf;
             std::vector<int32_t> cbuf((size_t) S, 0), ctail;
             strata::spec::PromptLookupSource lookup_src(sfx);
             static const bool chain_fixed = std::getenv("STRATA_LOOKUP_CHAIN_FIXED") != nullptr;   // no policy gate
@@ -23120,7 +23122,7 @@ int main(int argc, char** argv) {
                         strata::spec::WindowRuleIn wr;
                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
-                        wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                        wr.draft_conf = (req_df2 && df2_adapt_on) ? df2_adapt_conf : o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
@@ -23466,6 +23468,12 @@ int main(int argc, char** argv) {
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
+                if (req_df2 && df2_adapt_on && !first_window && !from_sfx && T_mtp > 1) {
+                    const double acc = std::min(1.0, (double) std::max(0, a) / (double) (T_mtp - 1));
+                    df2_acc_ema = 0.85 * df2_acc_ema + 0.15 * acc;
+                    const double c = std::clamp(o.draft_conf * (0.62 / std::max(0.30, df2_acc_ema)), 0.35, 0.55);
+                    df2_adapt_conf = 0.65 * df2_adapt_conf + 0.35 * c;
+                }
                 if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
