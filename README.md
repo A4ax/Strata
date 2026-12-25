@@ -34,6 +34,27 @@
 > Short prompts are PCIe/all-expert bound on 16 GB: 1.6k ≈ 1,040 tok/s, 3.7k ≈ 1,339 tok/s, 6.2k ≈ 1,521 tok/s.
 > This is one P100 card only — no tensor cores, no DP4A, 62 GiB RAM. See [config, build, numbers and caveats](P100-QWEN4-1M.md).
 
+### Optional Tesla P100 overclocking
+
+The P100 engine runs at stock clocks with **no overclocking required** (stock
+1328 MHz core / 715 MHz HBM / 250 W); the overclock toolkit is completely
+optional and the engine has no dependency on it.
+
+For users who want to push the P100 further, see:
+
+**https://github.com/A4ax/Tesla-P100-overclocking**
+
+That repository provides RAM-vBIOS core OC, HBM PLL OC, boot persistence,
+install/uninstall scripts and monitoring. The tested stable profile is
+**1556 MHz core / 810 MHz HBM / 300 W**. With the current P100 engine fixes
+and overclock enabled, real Paseo chats measured **1,954.7 tok/s prefill at
+30k**, **1,910.5 tok/s at 128k**, **1,823.5 tok/s at 256k**, **1,572.5 tok/s
+at 500k**, and **1,226.4 tok/s at ~988k**, with 136–157 tok/s short-decode
+and no uncorrectable ECC/Xid errors in the final profile. Longer contexts
+reach ~80 °C thermal slowdown; higher core clocks (1607 MHz+) were unstable.
+Overclocking is unsupported/out-of-spec and requires adequate cooling; read
+its risks and recovery docs before installing.
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
