@@ -345,6 +345,8 @@ private:
     double clamp_sample(int t, double ms) const;
     static constexpr int kPBuckets = 8;
     std::array<double, kPBuckets> pa_ok_{}, pa_n_{};       // MTP drafts reached / accepted by probability bucket (decayed)
+    std::array<double, kMaxT> depth_ok_{}, depth_n_{};     // STRATA_MTP_RULE: per-depth survival counts (decayed)
+    double draft_rule_chance(int depth, double p) const;
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> last_{};   // the round at which each size was last measured
     // Gated proposals (observe_committed / defer_cost / apply_costs); all zero or empty on any other path.
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> tried_{};      // lookup windows of that size run with no time yet

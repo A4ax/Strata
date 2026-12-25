@@ -749,7 +749,10 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     if (ring_cells > 0 ? ring_off : main_off) return p;
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
-        if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
+        if (r < p.pages) {
+            p.mode = 2; p.slots = r;
+            p.pooled_rows = p.slots + 2 + s.idx_block + 1;   // ring-aware drafter indexer: ring rows, two spares, and packed tail/dead/block_pos rows
+        }
     } else {
         const int64_t r = (std::max(g_kv_resident, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 1; p.slots = r; }
@@ -912,6 +915,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
+    st.idx_ring_blocks = p.mode == 2 ? p.slots : 0;
     const uint64_t idx_pooled_begin = c.used;
     st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
     st.idx_pooled_allocation = st.idx_pooled;

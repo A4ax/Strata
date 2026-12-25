@@ -17,6 +17,8 @@ Mathematical mapping (identical to `llama.cpp/conversion/qwen4exp.py` in reverse
     and `block_inject_weight` [HC, HC*N].
   * RMSNorm weights in GGUF already carry the Gemma `+1.0` offset from conversion, so they are written
     directly as F32 without adding `+1.0` a second time.
+  * `indexer.{q,k}_proj.weight` stay BF16 and `indexer.{q,k}_norm.weight` stay F32 for the optional
+    ring-aware MTP QSA indexer (`STRATA_MTP_INDEXER=0` disables it).
   * Routed experts (`ffn_{gate,up,down}_exps`) are interleaved per expert in `NativeExpertLayout` order
     `[gate | up | down]` as raw `native` GGUF blocks or re-quantized to `iq4_nl` / `q4_0` / `q8_0`.
 """
@@ -165,6 +167,10 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
     def add_q8(dst_name: str, suffix: str, rows: int, cols: int) -> None:
         entries.append((dst_name, "q8_0", rows, cols, _to_q8_0_bytes(req(suffix), rows, cols)))
 
+    def add_bf16(dst_name: str, suffix: str, rows: int, cols: int) -> None:
+        arr = _dequant_f32(req(suffix), (rows, cols))
+        entries.append((dst_name, "bf16", rows, cols, _to_bf16_bytes(arr)))
+
     def add_bf16_pair(dst_prefix: str, src_prefix: str) -> None:
         merged = b + f"{src_prefix}_down_inject.weight"
         if merged in tens:
@@ -195,6 +201,11 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
     add_q8("self_attn.o_proj.weight", "attn_output.weight", N, NH * HD)
     add_norm("self_attn.q_norm.weight", "attn_q_norm.weight", HD)
     add_norm("self_attn.k_norm.weight", "attn_k_norm.weight", HD)
+    # QSA indexer tensors for sparse MTP attention over the drafter's window ring.
+    add_bf16("self_attn.indexer.q_proj.weight", "indexer.q_proj.weight", 4 * 128, N)
+    add_bf16("self_attn.indexer.k_proj.weight", "indexer.k_proj.weight", 128, N)
+    add_norm("self_attn.indexer.q_norm.weight", "indexer.q_norm.weight", 128)
+    add_norm("self_attn.indexer.k_norm.weight", "indexer.k_norm.weight", 128)
 
     # MLP hyper-connection + router + shared expert
     add_norm("mlp_hyper_connection.hc_norm.weight", "hc_ffn_norm.weight", HC_DIM)

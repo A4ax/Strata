@@ -51,6 +51,7 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/mtp_indexer.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
@@ -1701,6 +1702,12 @@ struct Prefill::Impl {
     uint16_t* p100g_gu = nullptr;
     uint16_t* p100g_h = nullptr;
     uint16_t* p100g_d = nullptr;
+    uint16_t* p100g_x2 = nullptr;
+    uint16_t* p100g_wgu2 = nullptr;
+    uint16_t* p100g_wd2 = nullptr;
+    void* p100g_side = nullptr;
+    void* p100g_ready[2] = {};
+    void* p100g_free[2] = {};
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     // THE PROMPT ROOM's resolved counts for this layout (carve): the rule's ring, the room's first slot (past the
@@ -1905,6 +1912,14 @@ void Prefill::release() {
     if (impl_->p100g_gu) { cudaFree(impl_->p100g_gu); impl_->p100g_gu = nullptr; }
     if (impl_->p100g_h) { cudaFree(impl_->p100g_h); impl_->p100g_h = nullptr; }
     if (impl_->p100g_d) { cudaFree(impl_->p100g_d); impl_->p100g_d = nullptr; }
+    if (impl_->p100g_x2) { cudaFree(impl_->p100g_x2); impl_->p100g_x2 = nullptr; }
+    if (impl_->p100g_wgu2) { cudaFree(impl_->p100g_wgu2); impl_->p100g_wgu2 = nullptr; }
+    if (impl_->p100g_wd2) { cudaFree(impl_->p100g_wd2); impl_->p100g_wd2 = nullptr; }
+    if (impl_->p100g_side) { (void) cudaStreamDestroy((cudaStream_t) impl_->p100g_side); impl_->p100g_side = nullptr; }
+    for (int i = 0; i < 2; ++i) {
+        if (impl_->p100g_ready[i]) { (void) cudaEventDestroy((cudaEvent_t) impl_->p100g_ready[i]); impl_->p100g_ready[i] = nullptr; }
+        if (impl_->p100g_free[i]) { (void) cudaEventDestroy((cudaEvent_t) impl_->p100g_free[i]); impl_->p100g_free[i] = nullptr; }
+    }
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
@@ -3104,13 +3119,22 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     const float* w_kn = mtp.tensor_f32("self_attn.k_norm.weight");
     if (!w_ne || !w_fe || !w_nh || !w_fh || !w_hn || !w_dn || !w_up || !w_k || !w_v || !w_kn)
         return decline("a drafter tensor is missing (Q8_0 projections / norms)");
+    const bool idx_on = mtp.indexer_on();
+    const uint16_t* w_ik = idx_on ? mtp.tensor_bf16("self_attn.indexer.k_proj.weight") : nullptr;
+    const float* w_ikn = idx_on ? mtp.tensor_f32("self_attn.indexer.k_norm.weight") : nullptr;
+    if (idx_on && (!w_ik || !w_ikn)) return decline("the drafter indexer tensors are missing");
     const core::NativeEmbed* nemb = core::native_embed();
     const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
     if (!nemb && (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
                   (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
         return decline("the token embedding is not gatherable on this path");
     // the cells the drafter's window can still reach
-    const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
+    int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
+    if (idx_on) {
+        const int64_t abs0 = cell0 + r0;
+        const int64_t aligned = abs0 & ~(int64_t) 3;
+        r0 = aligned >= cell0 ? aligned - cell0 : 0;
+    }
     if (r0 >= n) return true;
     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +
     // mixed_h, K and V (KV each), the token id
@@ -3121,7 +3145,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // integer dot products, mmvq), kept until MMQ leaves the build.
     static const bool f16_only = [] { const char* v = std::getenv("STRATA_MTP_BATCH_F16"); return v == nullptr || v[0] != '0'; }();
     const bool q8 = !f16_only && mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);   // #420
-    const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
+    const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1 + 128) + 2 * (Nn + 2 * HCN + LR + 2 * Nn) + 64 +
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 8 * g.hc : 0);   // (8 * hc: the row table twice, see its margin below)
     int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
     if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
@@ -3143,8 +3167,10 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     float* grs = (float*) carve((size_t) B * HC * 4);
     float* mixed = (float*) carve((size_t) B * Nn * 4);
     uint16_t* mixed_h = (uint16_t*) carve((size_t) B * Nn * 2);
+    uint16_t* mixed_bf = (uint16_t*) carve((size_t) B * Nn * 2);
     float* Kc = (float*) carve((size_t) B * KV * 4);
     float* Vc = (float*) carve((size_t) B * KV * 4);
+    float* Iraw = idx_on ? (float*) carve((size_t) B * 128 * 4) : nullptr;
     int32_t* tok = (int32_t*) carve((size_t) B * 4);
     void* xq = q8 ? carve(mmq::q8_bytes(B * g.hc, Nn)) : nullptr;
     // The row table is read past its end by llama.cpp's MMQ (a whole J-column tile from the start of each tile; the stream-k fixup up to roundup(max_rows, J)
@@ -3160,6 +3186,11 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     const double ms_idle = ms_since(ti0);
     const auto tl0 = Clock::now();
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
+    if (idx_on) {
+        const int64_t rb = st.idx_ring_blocks > 0 ? st.idx_ring_blocks : (st.max_cells / s.idx_block + 1);
+        if (rb <= 0 || n - r0 > rb * s.idx_block)
+            return decline("the drafter's index ring cannot hold this prompt chunk");
+    }
     std::vector<int32_t> tk((size_t) B);
     if (q8) {
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
@@ -3218,7 +3249,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         m.gemm.bf16(xn16, w_dn, lo, nb, LR, HCN);
         gr_silu(lo, lo16, nb, m.cs);
         m.gemm.bf16(lo16, w_up, gated, nb, HCN, LR);
-        gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, m.cs, mixed_h);
+        gr_mix_r(Rm, grs, w_hn, gated, mixed, mixed_bf, nb, m.cs, mixed_h);
         // K and V into the drafter's cache, as the prompt path's QSA layers append theirs
         proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
         proj(mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0);
@@ -3233,6 +3264,12 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         } else {
             kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
+        }
+        if (idx_on) {
+            m.gemm.bf16(mixed_bf, w_ik, Iraw, nb, 128, Nn);
+            const int64_t rb = st.idx_ring_blocks > 0 ? st.idx_ring_blocks : (st.max_cells / s.idx_block + 1);
+            strata::kernels::mtp_indexer_append_batch(Iraw, nb, c0, 0, w_ikn, EPS, st.idx_tail, st.idx_dead,
+                                                      st.idx_pooled, rb, s, st.max_cells, strata::kernels::rope_scaling(), m.cs);
         }
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
@@ -4049,6 +4086,42 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
+bool native_proj_half(Gemm& gm, const core::WeightRef* w, const uint16_t* X, uint16_t* Y, int64_t T,
+                      const std::string& name, std::string& err) {
+    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    if (!gm.native_half(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0)) {
+        err = "prefill: the P100 compact FP16 output projection failed for " + name;
+        return false;
+    }
+    return true;
+}
+bool qsa_qf_half(const Gemm& gm, const core::WeightRef* wq, int64_t T) {
+#if defined(STRATA_USE_HIP)
+    (void) gm; (void) wq; (void) T;
+    return false;
+#else
+    return wq != nullptr && gm.native_half_supported(T, wq->ne1, wq->ne0, 0.0f, 0);
+#endif
+}
+bool gdn_compact_half(const Gemm& gm, const core::WeightRef* wqkv, const core::WeightRef* wg, int64_t T) {
+#if defined(__HIPCC__)
+    (void) gm; (void) wqkv; (void) wg; (void) T;
+    return false;
+#else
+    static const bool conv_ok = [] {
+        const char* v = std::getenv("STRATA_GDN_CONVL2");
+        return v != nullptr && std::atoi(v) >= 2 && std::getenv("STRATA_GDN_CONV_SERIAL") == nullptr;
+    }();
+    static const bool rec_ok = [] {
+        const char* v = std::getenv("STRATA_GDN_REC_WARP");
+        return v != nullptr && std::atoi(v) == 3 && std::getenv("STRATA_GDN_REC_HEADS") == nullptr &&
+               std::getenv("STRATA_GDN_CHUNK") == nullptr;
+    }();
+    return conv_ok && rec_ok && T > 64 && wqkv && wg &&
+           gm.native_half_supported(T, wqkv->ne1, wqkv->ne0, 0.0f, 0) &&
+           gm.native_half_supported(T, wg->ne1, wg->ne0, 0.0f, 0);
+#endif
+}
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
@@ -4371,6 +4444,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     const int64_t planned_C = forced > 0 ? 0 : plan_chunk(n);
     const int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
+    int64_t chunk_step = C;
+    if (hand_in_ == nullptr && next_ == nullptr && forced <= 0 && planned_C <= 0 && n > C && !m.fused_bufs) {
+        const int64_t nch = (n + C - 1) / C;
+        const int64_t per = (n + nch - 1) / nch;
+        chunk_step = ((per + 255) / 256) * 256;
+        if (chunk_step > C) chunk_step = C;
+        if (chunk_step <= 0) chunk_step = C;
+    }
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
     const bool single_chunk = hand_in_ == nullptr ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
     // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
@@ -4453,7 +4534,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) tap_local_[i]] = (int) i;
     }
 #endif
-    for (int64_t c0 = 0; c0 < n; c0 += C) {
+    for (int64_t c0 = 0; c0 < n; c0 += chunk_step) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
         // waits for the later stages to read them)
@@ -4470,7 +4551,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          (long long) n, (long long) stage_lb_, (long long) stage_le_, ms);
             std::fflush(stderr);
         }
-        const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        const int64_t T = std::min(chunk_step, n - c0), p0 = pos0 + c0;
         // A fused layout carved with a tail (relayout's `tail`, loan_rules.hpp) holds MMQ's rows for that many tokens of a
         // chunk below the stream floor: a longer one would overrun GU / H / Xq / Hq (an illegal access, or a hang).  The
         // lend sizes the tail from the segment, so this is the clean error for anything that drifts from it.
@@ -5212,10 +5293,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     hcd = true;
                 }
-                if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
-                gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo, xf16);
+                bool down_silu_done = false;
+                if (!hcd && !hdown) {
+                    if (!m.lo16_lo && wd->q8_scale == nullptr && wd->kind == core::WeightKind::Bf16InF32 && wd->data &&
+                        wd->ne0 == D && wd->ne1 == LR)
+                        down_silu_done = m.gemm.bf16_hc_down_silu(m.xn16, (const uint16_t*) wd->data, m.lo16, T, LR, D,
+                                                                  xf16, xf16);
+                    if (!down_silu_done &&
+                        !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16))
+                        return false;
+                }
+                if (!down_silu_done) gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo, xf16);
                 pt.mark(kPfHcUp, cs);
-                bool need_mixed_f32 = (half == 1);
+                static const bool upmix_check = std::getenv("STRATA_HC_UPMIX_CHECK") != nullptr;
+                const bool mixed_f32_unused = half == 1 && m.dm_half && !gr_unfused() && !tap_block_ && !upmix_check;
+                bool need_mixed_f32 = (half == 1) && !mixed_f32_unused;
 #if defined(STRATA_HAVE_DFLASH2)
                 if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)
                     need_mixed_f32 = true;
@@ -5296,7 +5388,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfGdn, cs);
                     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                    const bool gdn_half = !kva_state_only && gdn_compact_half(m.gemm, wqkv, wg, T);
+                    if (gdn_half) {
+                        if (!native_proj_half(m.gemm, wqkv, m.mixed_h, reinterpret_cast<uint16_t*>(m.qkv), T,
+                                              v.name("attn_qkv.weight"), err)) return false;
+                    } else if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
                     // KVA: the gate projection feeds only the output normalization, which a state-only layer skips
                     // (STRATA_KVA_GDN_NORM=1 keeps the full recurrence as the A/B control for the state-only one)
                     static const bool kva_gdn_norm = [] {
@@ -5304,7 +5400,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         return v != nullptr && std::atoi(v) != 0;
                     }();
                     if ((!kva_state_only || kva_gdn_norm) &&
-                        !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                        (gdn_half ? !native_proj_half(m.gemm, wg, m.mixed_h, reinterpret_cast<uint16_t*>(m.z), T,
+                                                      v.name("attn_gate.weight"), err)
+                                  : !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)))
+                        return false;
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
@@ -5317,11 +5416,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y);
 #endif
-                    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    if (!fused_gdn) {
+                        if (gdn_half)
+                            gdn_conv_half(conv, reinterpret_cast<const uint16_t*>(m.qkv), (const float*) wc->data, m.hbuf,
+                                          T, EPS, m.cs);
+                        else
+                            gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    }
                     pt.mark(kPfGdnRec, cs);
                     if (fused_gdn) {
                     } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
                         gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs);
+                    else if (gdn_half)
+                        gdn_recurrence_halfz(state, m.hbuf, m.gate, m.beta, reinterpret_cast<const uint16_t*>(m.z),
+                                             (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs, ld_y);
                     else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
@@ -5351,7 +5459,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
-                    if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    const bool qf_half = !kva_state_only && qsa_fuse_nr() && qsa_qf_half(m.gemm, wq, T);
+                    if (!kva_state_only && !qf_half &&
+                        !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    if (qf_half &&
+                        !native_proj_half(m.gemm, wq, m.mixed_h, reinterpret_cast<uint16_t*>(m.Qf), T,
+                                          v.name("attn_q.weight"), err)) return false;
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
@@ -5424,7 +5537,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
                     if (qsa_fuse_nr()) {
-                        rms_rope_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                        if (qf_half)
+                            rms_rope_rows_half(reinterpret_cast<const uint16_t*>(m.Qf), kNHead * 2 * kHeadDim, 2 * kHeadDim,
+                                               m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0,
+                                               strata::kernels::rope_scaling(), m.cs);
+                        else
+                            rms_rope_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T,
+                                          kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
                     } else {
                         split_q(m.Qf, m.q, T, m.cs);
                         rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
@@ -5687,7 +5806,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
-                    if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                    if (!gated) {
+                        if (qf_half)
+                            gate_attn_half(m.attn, reinterpret_cast<const uint16_t*>(m.Qf), m.attn_h, T, m.cs, ld_a);
+                        else
+                            gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                    }
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
@@ -7734,24 +7858,51 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (p100_batch && !p100_will_fuse && m.p100g_x == nullptr) {
                                 const size_t xs_b = (size_t) 4 * 1024 * N * 2;
                                 const size_t wg_b = (size_t) 4 * kFF2 * N * 2;
-                                const size_t wd_b = (size_t) 8 * N * kFF * 2;
+                                const size_t wd_b = (size_t) 4 * N * kFF * 2;
                                 const size_t gu_b = (size_t) 4 * 1024 * kFF2 * 2;
-                                const size_t h_b = (size_t) 8 * 1024 * kFF * 2;
-                                const size_t d_b = (size_t) 8 * 1024 * N * 2;
+                                const size_t h_b = (size_t) 4 * 1024 * kFF * 2;
+                                const size_t d_b = (size_t) 4 * 1024 * N * 2;
                                 void* px = nullptr; void* pwgu = nullptr; void* pwd = nullptr;
                                 void* pgu = nullptr; void* ph = nullptr; void* pd = nullptr;
+                                void* px2 = nullptr; void* pwgu2 = nullptr; void* pwd2 = nullptr;
+                                static const bool want_side = [] {
+                                    const char* v = std::getenv("STRATA_P100_DQ_SIDE");
+                                    return v == nullptr || std::atoi(v) != 0;
+                                }();
                                 bool okg = cudaMalloc(&px, xs_b) == cudaSuccess && cudaMalloc(&pwgu, wg_b) == cudaSuccess &&
                                            cudaMalloc(&pwd, wd_b) == cudaSuccess && cudaMalloc(&pgu, gu_b) == cudaSuccess &&
                                            cudaMalloc(&ph, h_b) == cudaSuccess && cudaMalloc(&pd, d_b) == cudaSuccess;
+                                cudaStream_t side = nullptr;
+                                cudaEvent_t ready[2] = {}, free_ev[2] = {};
+                                if (okg && want_side) {
+                                    okg = cudaMalloc(&px2, xs_b) == cudaSuccess && cudaMalloc(&pwgu2, wg_b) == cudaSuccess &&
+                                          cudaMalloc(&pwd2, wd_b) == cudaSuccess &&
+                                          cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking) == cudaSuccess;
+                                    for (int i = 0; okg && i < 2; ++i)
+                                        okg = cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming) == cudaSuccess &&
+                                              cudaEventCreateWithFlags(&free_ev[i], cudaEventDisableTiming) == cudaSuccess;
+                                }
                                 if (!okg) {
                                     (void) cudaGetLastError();
                                     if (px) cudaFree(px); if (pwgu) cudaFree(pwgu); if (pwd) cudaFree(pwd);
                                     if (pgu) cudaFree(pgu); if (ph) cudaFree(ph); if (pd) cudaFree(pd);
+                                    if (px2) cudaFree(px2); if (pwgu2) cudaFree(pwgu2); if (pwd2) cudaFree(pwd2);
+                                    if (side) (void) cudaStreamDestroy(side);
+                                    for (int i = 0; i < 2; ++i) {
+                                        if (ready[i]) (void) cudaEventDestroy(ready[i]);
+                                        if (free_ev[i]) (void) cudaEventDestroy(free_ev[i]);
+                                    }
                                     std::fprintf(stderr, "prefill: p100_batch scratch allocation failed; falling back to per-expert FP16 path\n");
                                     p100_batch = false;
                                 } else {
                                     m.p100g_x = (uint16_t*) px; m.p100g_wgu = (uint16_t*) pwgu; m.p100g_wd = (uint16_t*) pwd;
                                     m.p100g_gu = (uint16_t*) pgu; m.p100g_h = (uint16_t*) ph; m.p100g_d = (uint16_t*) pd;
+                                    m.p100g_x2 = (uint16_t*) px2; m.p100g_wgu2 = (uint16_t*) pwgu2; m.p100g_wd2 = (uint16_t*) pwd2;
+                                    m.p100g_side = (void*) side;
+                                    for (int i = 0; i < 2; ++i) {
+                                        m.p100g_ready[i] = (void*) ready[i];
+                                        m.p100g_free[i] = (void*) free_ev[i];
+                                    }
                                     cudaMemsetAsync(m.p100g_x, 0, xs_b, m.cs);
                                     cudaMemsetAsync(m.p100g_h, 0, h_b, m.cs);
                                 }
@@ -7809,15 +7960,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         moe_half_dm = true;
                                     }
                                 } else {
+                                static const bool p100_direct = [] {
+                                    const char* v = std::getenv("STRATA_P100_DIRECT");
+                                    return v != nullptr && std::atoi(v) != 0;
+                                }();
                                 std::vector<size_t> small;
-                                for (size_t j = 0; j < order.size(); ++j)
-                                    if (m.cnt[(size_t) order[j]] <= 1024) small.push_back(j);
+                                if (!p100_direct)
+                                    for (size_t j = 0; j < order.size(); ++j)
+                                        if (m.cnt[(size_t) order[j]] <= 1024) small.push_back(j);
                                 std::sort(small.begin(), small.end(), [&](size_t a, size_t b) {
                                     const int32_t ca = m.cnt[(size_t) order[a]], cb = m.cnt[(size_t) order[b]];
                                     return ca != cb ? ca > cb : a < b;
                                 });
                                 for (size_t j = 0; j < order.size(); ++j) {
-                                    if (m.cnt[(size_t) order[j]] <= 1024) continue;
+                                    if (m.cnt[(size_t) order[j]] <= 1024 && !p100_direct) continue;
                                     const int32_t e = order[j];
                                     const int64_t ne = m.cnt[(size_t) e];
                                     const int64_t o0 = m.off[(size_t) e];
@@ -7826,11 +7982,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     strata::kernels::iq_dequant_gu_f16(lf.gu_type, blob_of[j], blob_of[j] + lf.up_off,
                                                                        lf.n_ff, lf.n_embd, m.dq_gu[0], m.cs);
                                     pt.mark(kPfGemmGU, cs);
-                                    if (!m.gemm.f16_grouped_batched(m.dq_gu[0], m.Xs + (size_t) o0 * N, gu_scratch,
-                                                                    1, kFF2, (int) ne, N)) {
-                                        err = "prefill: large expert gate/up GEMM failed"; return false;
+                                    static const bool large_alt = [] {
+                                        const char* v = std::getenv("STRATA_P100_LARGE_SPLITK");
+                                        return v != nullptr && std::atoi(v) != 0;
+                                    }();
+                                    bool gu_done = false;
+                                    if (large_alt)
+                                        gu_done = m.gemm.f16_swiglu_half(m.Xs + (size_t) o0 * N, m.dq_gu[0],
+                                                                         m.Hh + (size_t) o0 * kFF, (int) ne, kFF2, N);
+                                    if (!gu_done) {
+                                        if (!m.gemm.f16_grouped_batched(m.dq_gu[0], m.Xs + (size_t) o0 * N, gu_scratch,
+                                                                        1, kFF2, (int) ne, N)) {
+                                            err = "prefill: large expert gate/up GEMM failed"; return false;
+                                        }
+                                        m.gemm.f16_group_swiglu(gu_scratch, m.Hh + (size_t) o0 * kFF, (int) ne, kFF);
                                     }
-                                    m.gemm.f16_group_swiglu(gu_scratch, m.Hh + (size_t) o0 * kFF, (int) ne, kFF);
                                     pt.mark(kPfGemmD, cs);
                                     strata::kernels::iq_dequant_f16(lf.d_type, blob_of[j] + lf.down_off, N * kFF,
                                                                     m.dq_d[0], m.cs);
@@ -7847,71 +8013,111 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     moe_half_dm = true;
                                 }
                                 constexpr size_t DGROUP = 4;
+                                struct SmallGroup {
+                                    size_t bn = 0;
+                                    const uint8_t* blobs[DGROUP] = {};
+                                    int slots[DGROUP] = {};
+                                    bool streamed[DGROUP] = {};
+                                    int64_t offs[DGROUP] = {};
+                                    int nes[DGROUP] = {};
+                                    int tpad_d = 0, tpad_g = 0;
+                                };
+                                std::vector<SmallGroup> groups;
+                                groups.reserve((small.size() + DGROUP - 1) / DGROUP);
                                 for (size_t b0 = 0; b0 < small.size(); b0 += DGROUP) {
-                                    const size_t bn = std::min<size_t>(DGROUP, small.size() - b0);
-                                    const uint8_t* blobs[8] = {};
-                                    int slots[8] = {};
-                                    bool streamed[8] = {};
-                                    int64_t offs[8] = {};
-                                    int nes[8] = {};
-                                    int tpad_d = 0;
-                                    for (size_t g = 0; g < bn; ++g) {
+                                    SmallGroup gr;
+                                    gr.bn = std::min<size_t>(DGROUP, small.size() - b0);
+                                    for (size_t g = 0; g < gr.bn; ++g) {
                                         const size_t j = small[b0 + g];
                                         const int32_t e = order[j];
-                                        offs[g] = m.off[(size_t) e];
-                                        nes[g] = (int) m.cnt[(size_t) e];
-                                        if (nes[g] > tpad_d) tpad_d = nes[g];
-                                        blobs[g] = blob_of[j];
-                                        slots[g] = slot_of[j];
-                                        streamed[g] = slots[g] >= 0;
+                                        gr.offs[g] = m.off[(size_t) e];
+                                        gr.nes[g] = (int) m.cnt[(size_t) e];
+                                        if (gr.nes[g] > gr.tpad_d) gr.tpad_d = gr.nes[g];
+                                        gr.blobs[g] = blob_of[j];
+                                        gr.slots[g] = slot_of[j];
+                                        gr.streamed[g] = gr.slots[g] >= 0;
                                     }
-                                    pt.mark(kPfDequant, cs);
-                                    for (size_t g = 0; g < bn; ++g)
-                                        strata::kernels::iq_dequant_f16(lf.d_type, blobs[g] + lf.down_off, N * kFF,
-                                                                        m.p100g_wd + g * N * kFF, m.cs);
-                                    for (size_t gg = 0; gg < bn; gg += 4) {
-                                        const size_t gn = std::min<size_t>(4, bn - gg);
-                                        int tpad_g = 0;
-                                        for (size_t g = 0; g < gn; ++g)
-                                            if (nes[gg + g] > tpad_g) tpad_g = nes[gg + g];
-                                        for (size_t g = 0; g < gn; ++g) {
-                                            strata::kernels::iq_dequant_gu_f16(lf.gu_type, blobs[gg + g],
-                                                                               blobs[gg + g] + lf.up_off,
-                                                                               lf.n_ff, lf.n_embd,
-                                                                               m.p100g_wgu + g * kFF2 * N, m.cs);
-                                            if (cudaMemcpyAsync(m.p100g_x + g * tpad_g * N,
-                                                                m.Xs + (size_t) offs[gg + g] * N,
-                                                                (size_t) nes[gg + g] * N * 2,
-                                                                cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
-                                                err = "prefill: grouped expert gather copy failed"; return false;
+                                    gr.tpad_g = gr.tpad_d;
+                                    groups.push_back(gr);
+                                }
+                                static const bool p100_dq_side = [] {
+                                    const char* v = std::getenv("STRATA_P100_DQ_SIDE");
+                                    return v == nullptr || std::atoi(v) != 0;
+                                }();
+                                auto enqueue_group_dequant = [&](const SmallGroup& gr, int slot, cudaStream_t s, bool async) -> bool {
+                                    if (async && m.p100g_side == nullptr) return false;
+                                    uint16_t* wx = slot ? m.p100g_x2 : m.p100g_x;
+                                    uint16_t* wgu = slot ? m.p100g_wgu2 : m.p100g_wgu;
+                                    uint16_t* wd = slot ? m.p100g_wd2 : m.p100g_wd;
+                                    if (async && cudaStreamWaitEvent(s, (cudaEvent_t) m.p100g_free[slot], 0) != cudaSuccess) return false;
+                                    for (size_t g = 0; g < gr.bn; ++g)
+                                        strata::kernels::iq_dequant_f16(lf.d_type, gr.blobs[g] + lf.down_off, N * kFF,
+                                                                        wd + g * N * kFF, s);
+                                    for (size_t g = 0; g < gr.bn; ++g) {
+                                        strata::kernels::iq_dequant_gu_f16(lf.gu_type, gr.blobs[g], gr.blobs[g] + lf.up_off,
+                                                                           lf.n_ff, lf.n_embd, wgu + g * kFF2 * N, s);
+                                        if (cudaMemcpyAsync(wx + g * gr.tpad_g * N, m.Xs + (size_t) gr.offs[g] * N,
+                                                            (size_t) gr.nes[g] * N * 2, cudaMemcpyDeviceToDevice, s) != cudaSuccess)
+                                            return false;
+                                    }
+                                    return !async || cudaEventRecord((cudaEvent_t) m.p100g_ready[slot], s) == cudaSuccess;
+                                };
+                                if (!groups.empty()) {
+                                    const bool side_on = p100_dq_side && m.p100g_side != nullptr;
+                                    if (side_on &&
+                                        (cudaEventRecord((cudaEvent_t) m.p100g_free[0], m.cs) != cudaSuccess ||
+                                         cudaEventRecord((cudaEvent_t) m.p100g_free[1], m.cs) != cudaSuccess ||
+                                         !enqueue_group_dequant(groups[0], 0, (cudaStream_t) m.p100g_side, true))) {
+                                        err = "prefill: P100 small-group dequant prefetch failed"; return false;
+                                    }
+                                    for (size_t gi = 0; gi < groups.size(); ++gi) {
+                                        const SmallGroup& gr = groups[gi];
+                                        const int slot = side_on ? (int) (gi & 1) : 0;
+                                        uint16_t* wx = slot ? m.p100g_x2 : m.p100g_x;
+                                        uint16_t* wgu = slot ? m.p100g_wgu2 : m.p100g_wgu;
+                                        uint16_t* wd = slot ? m.p100g_wd2 : m.p100g_wd;
+                                        pt.mark(kPfDequant, cs);
+                                        if (side_on) {
+                                            if (cudaStreamWaitEvent(m.cs, (cudaEvent_t) m.p100g_ready[slot], 0) != cudaSuccess) {
+                                                err = "prefill: waiting for P100 small-group dequant failed"; return false;
                                             }
-                                            if (streamed[gg + g]) {
-                                                cudaEventRecord(m.used[slots[gg + g]], m.cs);
-                                                m.used_of[slots[gg + g]] = slots[gg + g];
+                                        } else if (!enqueue_group_dequant(gr, 0, m.cs, false)) {
+                                            err = "prefill: P100 small-group dequant failed"; return false;
+                                        }
+                                        for (size_t g = 0; g < gr.bn; ++g) {
+                                            if (gr.streamed[g]) {
+                                                cudaEventRecord(m.used[gr.slots[g]], m.cs);
+                                                m.used_of[gr.slots[g]] = gr.slots[g];
                                             }
                                         }
                                         pt.mark(kPfGemmGU, cs);
-                                        if (!m.gemm.f16_grouped_batched(m.p100g_wgu, m.p100g_x, m.p100g_gu, (int) gn,
-                                                                        kFF2, tpad_g, N)) {
+                                        if (!m.gemm.f16_grouped_batched(wgu, wx, m.p100g_gu, (int) gr.bn, kFF2, gr.tpad_g, N)) {
                                             err = "prefill: grouped expert gate/up GEMM failed"; return false;
                                         }
-                                        for (size_t g = 0; g < gn; ++g)
-                                            m.gemm.f16_group_swiglu(m.p100g_gu + g * tpad_g * kFF2,
-                                                                    m.p100g_h + (gg + g) * tpad_d * kFF, nes[gg + g], kFF);
-                                    }
-                                    pt.mark(kPfGemmD, cs);
-                                    if (!m.gemm.f16_grouped_batched(m.p100g_wd, m.p100g_h, m.p100g_d, (int) bn,
-                                                                    N, tpad_d, kFF)) {
-                                        err = "prefill: grouped expert down GEMM failed"; return false;
-                                    }
-                                    for (size_t g = 0; g < bn; ++g) {
-                                        if (cudaMemcpyAsync(reinterpret_cast<uint16_t*>(m.Dm) + (size_t) offs[g] * N,
-                                                            m.p100g_d + g * tpad_d * N,
-                                                            (size_t) nes[g] * N * 2, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
-                                            err = "prefill: grouped expert scatter copy failed"; return false;
+                                        for (size_t g = 0; g < gr.bn; ++g)
+                                            m.gemm.f16_group_swiglu(m.p100g_gu + g * gr.tpad_g * kFF2,
+                                                                    m.p100g_h + g * gr.tpad_d * kFF, gr.nes[g], kFF);
+                                        pt.mark(kPfGemmD, cs);
+                                        if (!m.gemm.f16_grouped_batched(wd, m.p100g_h, m.p100g_d, (int) gr.bn, N, gr.tpad_d, kFF)) {
+                                            err = "prefill: grouped expert down GEMM failed"; return false;
                                         }
+                                        if (side_on && cudaEventRecord((cudaEvent_t) m.p100g_free[slot], m.cs) != cudaSuccess) {
+                                            err = "prefill: releasing P100 small-group dequant buffer failed"; return false;
+                                        }
+                                        for (size_t g = 0; g < gr.bn; ++g) {
+                                            if (cudaMemcpyAsync(reinterpret_cast<uint16_t*>(m.Dm) + (size_t) gr.offs[g] * N,
+                                                                m.p100g_d + g * gr.tpad_d * N,
+                                                                (size_t) gr.nes[g] * N * 2, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                                                err = "prefill: grouped expert scatter copy failed"; return false;
+                                            }
+                                        }
+                                        if (side_on && gi + 1 < groups.size() &&
+                                            !enqueue_group_dequant(groups[gi + 1], (int) ((gi + 1) & 1),
+                                                                   (cudaStream_t) m.p100g_side, true)) {
+                                            err = "prefill: P100 small-group dequant prefetch failed"; return false;
+                                        }
+                                        moe_half_dm = true;
                                     }
-                                    moe_half_dm = true;
                                 }
                                 }
                                 while (k < kend) {
@@ -9756,8 +9962,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
                     else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
                     normed = false;
-                    if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
-                    gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
+                    bool down_silu_done = false;
+                    if (!m.lo16_lo && wd->q8_scale == nullptr && wd->kind == core::WeightKind::Bf16InF32 && wd->data &&
+                        wd->ne0 == D && wd->ne1 == LR)
+                        down_silu_done = m.gemm.bf16_hc_down_silu(m.xn16, (const uint16_t*) wd->data, m.lo16, T, LR, D,
+                                                                  false, false);
+                    if (!down_silu_done) {
+                        if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
+                        gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
+                    }
                     if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
                     if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
                     if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
@@ -9787,8 +10000,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfGdn, cs);
                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                        const bool gdn_half = gdn_compact_half(m.gemm, wqkv, wg, T);
+                        if (gdn_half) {
+                            if (!native_proj_half(m.gemm, wqkv, m.mixed_h, reinterpret_cast<uint16_t*>(m.qkv), T,
+                                                  v.name("attn_qkv.weight"), err)) return false;
+                            if (!native_proj_half(m.gemm, wg, m.mixed_h, reinterpret_cast<uint16_t*>(m.z), T,
+                                                  v.name("attn_gate.weight"), err)) return false;
+                        } else {
+                            if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                            if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                        }
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         pt.mark(kPfGdnConv, cs);
@@ -9798,10 +10019,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0);
 #endif
-                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                        if (!fused_gdn) {
+                            if (gdn_half)
+                                gdn_conv_half(conv, reinterpret_cast<const uint16_t*>(m.qkv), (const float*) wc->data,
+                                              m.hbuf, T, EPS, cs);
+                            else
+                                gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                        }
                         pt.mark(kPfGdnRec, cs);
-                        if (!fused_gdn)
-                            gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+                        if (!fused_gdn) {
+                            if (gdn_half)
+                                gdn_recurrence_halfz(state, m.hbuf, m.gate, m.beta, reinterpret_cast<const uint16_t*>(m.z),
+                                                     (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+                            else
+                                gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+                        }
                         pt.mark(kPfGdnOut, cs);
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
                         ++gdn_index;
@@ -9819,7 +10051,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfQsa, cs);
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                         if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                        const bool qf_half = qsa_fuse_nr() && qsa_qf_half(m.gemm, wq, T);
+                        if (!qf_half && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                        if (qf_half &&
+                            !native_proj_half(m.gemm, wq, m.mixed_h, reinterpret_cast<uint16_t*>(m.Qf), T,
+                                              v.name("attn_q.weight"), err)) return false;
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (qsa_fuse_nr()) {
@@ -9874,7 +10110,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                     (p0 + T + s.page_size - 1) / s.page_size, s, cs);
                         }
                         if (qsa_fuse_nr()) {
-                            rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs);
+                            if (qf_half)
+                                rms_rope_rows_half(reinterpret_cast<const uint16_t*>(m.Qf), kQFull, 2 * kHeadDim, m.q, kQW,
+                                                   (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0,
+                                                   strata::kernels::rope_scaling(), cs);
+                            else
+                                rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead,
+                                              kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs);
                         } else {
                             split_q(m.Qf, m.q, T, cs);
                             rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, cs);
@@ -9935,7 +10177,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                         if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                         pt.mark(kPfQsa, cs);
-                        if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                        if (!gated) {
+                            if (qf_half)
+                                gate_attn_half(m.attn, reinterpret_cast<const uint16_t*>(m.Qf), m.attn_h, T, cs);
+                            else
+                                gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                        }
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
                         ++qsa_index;
                     } else {

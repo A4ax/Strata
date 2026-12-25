@@ -247,7 +247,8 @@ struct QsaState {
     uint8_t* host_device_base = nullptr;
     size_t host_allocation_bytes = 0;
     strata::kernels::KvStreamMap map;
-    int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
+    int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled`
+    int64_t idx_ring_blocks = 0;     ///< ring wrapped indexer pooled rows (MTP drafter); 0 = linear
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence

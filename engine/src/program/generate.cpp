@@ -17202,9 +17202,9 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on_mtp(mtp.device());
                 strata::core::ConversationKv image;
                 if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
-                    !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                    !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, true, e) ||
                     !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
-                                                           draft_geometry, upto, false, e) ||
+                                                           draft_geometry, upto, true, e) ||
                     cudaDeviceSynchronize() != cudaSuccess)
                     return false;
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
@@ -17286,8 +17286,8 @@ int main(int argc, char** argv) {
                 strata::core::ConversationKv image;
                 if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
                     !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
-                                                        draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                                                        draft_geometry, upto, true, e) ||
+                    !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, true, e) ||
                     cudaDeviceSynchronize() != cudaSuccess)
                     return false;
                 mtp.set_prompt_len(upto);
@@ -20270,7 +20270,7 @@ int main(int argc, char** argv) {
                     const auto& draft_kv = stages.empty() || mtp_first ? incoming->kv.back() : incoming->stage_images.back().kv.back();
                     const strata::core::OnDevice on_d(stages.empty() || mtp_first ? 0 : stages.back()->dev);
                     if (!strata::core::conversation_kv_verify(draft_kv, mtp.kv_state(), g,
-                            int64_t(incoming->live.ids.size()), false, draft_hash, err)) {
+                            int64_t(incoming->live.ids.size()), true, draft_hash, err)) {
                         std::printf("ERR verifying restored draft KV: %s\n", err.c_str());
                         return 1;
                     }
@@ -21015,15 +21015,14 @@ int main(int argc, char** argv) {
                                      !o.prefill_head_alias && o.batch <= 1;
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
-                    if (!p.lent.empty()) {
+                    const bool had_lent = !p.lent.empty();
+                    if (had_lent) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
                         if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
                                                          : want <= p.lent_chunk) continue;
-                        // ONLY this participant's loan goes back: `refill` would return the other participants'
-                        // loans too, and their buffers are still laid out in their caches - marking those slots
-                        // resident again would hand the next window a prompt buffer in place of an expert
-                        if (!refill_one(p, e)) return false;
+                        // Do not refill yet: the new layout is computed below.  If it is a superset of the old loan
+                        // (the common mid-request chunk growth), keep the existing lent slots and extend the loan.
                     }
                     const strata::core::OnDevice on(p.dev);
                     int64_t want_p = want;
@@ -21081,6 +21080,10 @@ int main(int argc, char** argv) {
                                          "auto chunk's (%lld slots): starting it earlier (#2090)\n", (long long) want_p,
                                          (long long) need_p, (long long) (p.cache->slots() - p.first));
                         first = (int32_t) (p.cache->slots() - need_p);
+                    }
+                    if (had_lent && !(p.first_now >= 0 && first <= p.first_now)) {
+                        // Shrinking or moving the loan: return this participant's old lent slots before relayout.
+                        if (!refill_one(p, e)) return false;
                     }
                     if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
                         const auto t_rl = Clock::now();
@@ -21879,6 +21882,12 @@ int main(int argc, char** argv) {
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }
+            if (root_at > 0 && o.prefill_chunk > 0 && !multi_gpu && stages.empty() && n - 1 > read_from) {
+                const int64_t c = o.prefill_chunk;
+                const int64_t cut_chunks = (root_at - read_from + c - 1) / c + ((n - 1) - root_at + c - 1) / c;
+                const int64_t whole_chunks = ((n - 1) - read_from + c - 1) / c;
+                if (cut_chunks > whole_chunks) root_at = -1;
+            }
             static const bool message_checkpoint = [] {
                 const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
                 return e != nullptr && std::atoi(e) != 0;
@@ -23613,6 +23622,13 @@ int main(int argc, char** argv) {
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
+                if (use_mtp && !merged && (eos || produced_n >= cap_now())) {
+                    if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) {
+                        if (adapt_thr.joinable()) adapt_thr.join();
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                }
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
                 const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
                                      (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,

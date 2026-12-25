@@ -55,7 +55,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
                               : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
-    const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
+    // Ring-backed draft indexers keep one row per ring block plus packed tail/dead/block_pos rows.
+    const int64_t pooled = index && upto > 0 ? (st.idx_ring_blocks > 0 ? st.idx_pooled_rows : upto / s.idx_block + 1) : 0;
     // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V (#293,
     // STRATA_KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
     // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
@@ -83,6 +84,48 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     return true;
 }
 
+bool pack_ring_indexer(const QsaState& st, const ModelGeometry& g, std::string& error) {
+    if (st.idx_ring_blocks <= 0 || st.idx_pooled == nullptr) return true;
+    const auto s = strata::kernels::qsa_real_shapes();
+    const int64_t D = g.idx_key_dim, base = st.idx_ring_blocks + 2;
+    if (st.idx_pooled_rows < base + s.idx_block + 1 || !st.idx_tail || !st.idx_dead || !st.idx_block_pos) {
+        error = "conversation snapshot: ring indexer state layout is too small";
+        return false;
+    }
+    float* pool = st.idx_pooled;
+    const cudaError_t e1 = cudaMemcpy(pool + base * D, st.idx_tail, (size_t) (s.idx_block - 1) * D * 4,
+                                      cudaMemcpyDeviceToDevice);
+    const cudaError_t e2 = cudaMemcpy(pool + (base + s.idx_block - 1) * D, st.idx_dead, (size_t) D * 4,
+                                      cudaMemcpyDeviceToDevice);
+    const cudaError_t e3 = cudaMemcpy(pool + (base + s.idx_block) * D, st.idx_block_pos, 4, cudaMemcpyDeviceToDevice);
+    if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess) {
+        (void) cudaGetLastError();
+        error = "conversation snapshot: packing the ring indexer state failed";
+        return false;
+    }
+    return true;
+}
+bool unpack_ring_indexer(const QsaState& st, const ModelGeometry& g, std::string& error) {
+    if (st.idx_ring_blocks <= 0 || st.idx_pooled == nullptr) return true;
+    const auto s = strata::kernels::qsa_real_shapes();
+    const int64_t D = g.idx_key_dim, base = st.idx_ring_blocks + 2;
+    if (st.idx_pooled_rows < base + s.idx_block + 1 || !st.idx_tail || !st.idx_dead || !st.idx_block_pos) {
+        error = "conversation snapshot: ring indexer state layout is too small";
+        return false;
+    }
+    const float* pool = st.idx_pooled;
+    const cudaError_t e1 = cudaMemcpy(st.idx_tail, pool + base * D, (size_t) (s.idx_block - 1) * D * 4,
+                                      cudaMemcpyDeviceToDevice);
+    const cudaError_t e2 = cudaMemcpy(st.idx_dead, pool + (base + s.idx_block - 1) * D, (size_t) D * 4,
+                                      cudaMemcpyDeviceToDevice);
+    const cudaError_t e3 = cudaMemcpy(st.idx_block_pos, pool + (base + s.idx_block) * D, 4, cudaMemcpyDeviceToDevice);
+    if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess) {
+        (void) cudaGetLastError();
+        error = "conversation snapshot: unpacking the ring indexer state failed";
+        return false;
+    }
+    return true;
+}
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     const bool host = st.kv_mode != 0 && !resident;
     if (st.kv_hybrid)
@@ -421,6 +464,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
+    if (index && !pack_ring_indexer(st, g, error)) return false;
     if (unchanged_tokens < 0 || unchanged_tokens > upto || unchanged_tokens > image.cells) {
         error = "conversation snapshot: invalid unchanged prefix";
         return false;
@@ -443,7 +487,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t keep = i == 4 ? (index && st.idx_ring_blocks == 0 ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (fast_host && i < 4) {
@@ -567,6 +611,7 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
         const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
                                         std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
+        if (!unpack_ring_indexer(st, g, error)) return false;
     }
     const auto status = cudaGetLastError();
     if (status == cudaSuccess) return true;
@@ -847,11 +892,12 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
     plan.layers.reserve(incoming.kv.size());
     const int64_t incoming_tokens = (int64_t) incoming.live.ids.size();
     for (size_t j = 0; j < incoming.kv.size(); ++j) {
-        const bool index = j < main_layers;
-        const QsaState& st = index ? ss.qsa_states[(size_t) ss.qsa_ord0 + j] : *draft;
+        const bool is_main = j < main_layers;
+        const bool index = true;
+        const QsaState& st = is_main ? ss.qsa_states[(size_t) ss.qsa_ord0 + j] : *draft;
         ConversationKv& image = incoming.kv[j];
         Layout a{}, b{};
-        if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
+        if ((is_main && st.kv_mode != 1) || (!is_main && st.kv_mode != 1 && st.kv_mode != 2) ||
             image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
             !layout(st, g, active_tokens, index, a, error) || !valid(st, a, active_tokens, error) ||
             !layout(st, g, incoming_tokens, index, b, error) || !valid(st, b, incoming_tokens, error) ||

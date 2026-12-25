@@ -61,6 +61,7 @@ public:
     /// P100 HC up (N 8192, K 256) and down (N 256, K 8192) BF16 -> FP16 GEMM with FP16 output.
     bool bf16_half_supported(int64_t N, int64_t K) const;
     bool bf16_half(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K, bool x_f16 = false);
+    bool bf16_hc_down_silu(const uint16_t* X, const uint16_t* W, uint16_t* Y16, int64_t T, int64_t N, int64_t K, bool x_f16, bool f16img);
     /// P100 grouped expert GEMM: L matrices Y[l] = X[l] . W[l]^T, all in FP16 (bits), contiguous per batch.
     bool f16_grouped_batched(const uint16_t* W, const uint16_t* X, uint16_t* Y, int L, int M, int tokens, int K);
     void f16_group_swiglu(const uint16_t* gu, uint16_t* h, int rows, int n_ff);
@@ -71,6 +72,9 @@ public:
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+    bool native_half_supported(int64_t T, int64_t N, int64_t K, float beta = 0.0f, int64_t ldx = 0) const;
+    bool native_half(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N,
+                     int64_t K, int64_t ldy16 = 0, float beta = 0.0f, int64_t ldx = 0);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in

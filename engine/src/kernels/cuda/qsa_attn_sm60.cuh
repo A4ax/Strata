@@ -150,12 +150,12 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
 
     __shared__ __align__(16) __half2 sq_h2[kG][2][16][4]; // same size, bank-swizzled 16-byte reads
     __shared__ __align__(16) union {
-        float sp[kG][TILE_C];                               // 2048 B (64) or 4096 B (128)
-        __half2 spt_dup[TILE_C][kG];                        // 2048 B (64) or 4096 B (128)
+        float sp[kG][TILE_C + 2];                               // padded to avoid 8-way score-store bank conflicts
+        __half2 spt_dup[TILE_C][12];                        // stride 12 half2: bank-conflict-free softmax broadcast
         __half2 s_red_h2[4][4][kHD / 2];                    // 4 heads at once (8192 B)
     } sm;
     __shared__ int srow[TILE_C];
-    __shared__ float sq_fac[kG], s_mrun[kG], s_lrun[kG], s_alpha[kG];
+    __shared__ float sq_fac[kG], s_mrun[kG], s_lrun[kG], s_alpha[kG], s_invl[kG];
 
     // Load Q into sq_h2 with per-head absmax normalization to [-16, +16] (immune to FP16 overflow/underflow)
     for (int h = warp; h < kG; h += W) {
@@ -170,7 +170,7 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
         }
         amax = wmax(amax);
         const float fac = (amax > 1e-30f) ? (amax * (1.0f / 16.0f)) : 1.0f;
-        const float inv = (amax > 1e-30f) ? (16.0f / amax) : 1.0f;
+        const float inv = (amax > 1e-30f) ? __fdividef(16.0f, amax) : 1.0f;
         if (lane == 0) {
             sq_fac[h] = fac * scale;
             s_mrun[h] = -FLT_MAX;
@@ -193,6 +193,7 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
     const int k_grp  = lane16 >> 2;
     const int hd16   = lane16 >> 1;
     const int v_grp  = lane >> 3;
+    const float qfac_reg = (kG == 8) ? sq_fac[hd16] : sq_fac[lane16];
 
     const uint4* k16 = reinterpret_cast<const uint4*>(p.k_q);
     const uint2* v8  = reinterpret_cast<const uint2*>(p.v_q);
@@ -270,7 +271,7 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
                     const float sa = reduce8_16(pa[0], pa[1], pa[2], pa[3], pa[4], pa[5], pa[6], pa[7], lane16);
                     const float sb = reduce8_16(pb[0], pb[1], pb[2], pb[3], pb[4], pb[5], pb[6], pb[7], lane16);
                     if ((lane16 & 1) == 0) {
-                        const float fac = sq_fac[hd16];
+                        const float fac = qfac_reg;
                         sm.sp[hd16][ca] = sa * fac;
                         sm.sp[hd16][cb] = sb * fac;
                     }
@@ -278,7 +279,7 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
                     const float sa = reduce12_16(pa, lane16);
                     const float sb = reduce12_16(pb, lane16);
                     if (lane16 < kG) {
-                        const float fac = sq_fac[lane16];
+                        const float fac = qfac_reg;
                         sm.sp[lane16][ca] = sa * fac;
                         sm.sp[lane16][cb] = sb * fac;
                     }
@@ -311,10 +312,10 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
                     }
                     if constexpr (kG == 8) {
                         const float s = reduce8_16(pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], pp[7], lane16);
-                        if ((lane16 & 1) == 0) sm.sp[hd16][c] = s * sq_fac[hd16];
+                        if ((lane16 & 1) == 0) sm.sp[hd16][c] = s * qfac_reg;
                     } else {
                         const float s = reduce12_16(pp, lane16);
-                        if (lane16 < kG) sm.sp[lane16][c] = s * sq_fac[lane16];
+                        if (lane16 < kG) sm.sp[lane16][c] = s * qfac_reg;
                     }
                 };
                 do_one(ca, ra);
@@ -495,11 +496,16 @@ attn_split_q8_sm60_kernel(const float* __restrict__ q, QsaAttnPools p,
 
     if (n_splits == 1 && attn != nullptr) {
         __syncthreads();
+        if (t < kG) {
+            const float l = s_lrun[t];
+            s_invl[t] = (l > 0.0f) ? __frcp_rn(l) : 0.0f;
+        }
+        __syncthreads();
 #pragma unroll
         for (int h = 0; h < kG; ++h) {
-            const float l = s_lrun[h];
+            const float il = s_invl[h];
             float2 v = out_acc[h];
-            if (l > 0.0f) { v.x /= l; v.y /= l; } else { v.x = 0.0f; v.y = 0.0f; }
+            v.x *= il; v.y *= il;
             *reinterpret_cast<float2*>(&attn[((size_t) kvh * kG + h) * kHD + 2 * t]) = v;
         }
         return;
@@ -569,7 +575,8 @@ attn_merge_sm60_w32_kernel(const float* __restrict__ part_acc,
         L = fmaf(pl[(size_t) c * kG], w, L);
         acc = fmaf(pa[(size_t) c * kG * kHD], w, acc);
     }
-    attn[(size_t) h * kHD + d] = L > 0.0f ? acc / L : 0.0f;
+    const float inv = L > 0.0f ? __frcp_rn(L) : 0.0f;
+    attn[(size_t) h * kHD + d] = acc * inv;
 }
 
 inline bool sm60_hfma2_attn_enabled() {
@@ -627,6 +634,13 @@ inline void launch_sm60_hfma2_batch(const float* q, const QsaAttnPools& pools,
         n_splits = n_chunks_64 < 33 ? n_chunks_64 : 33;
     } else {
         n_splits = n_chunks_128 < 128 ? n_chunks_128 : 128;
+        if (n_q <= 4) {
+            static const int mtp_splits = [] {
+                const char* v = std::getenv("STRATA_MTP_ATTN_SPLITS");
+                return v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
+            }();
+            if (mtp_splits > 0) n_splits = n_chunks_128 < mtp_splits ? n_chunks_128 : mtp_splits;
+        }
     }
 
     float* part_acc = scratch;

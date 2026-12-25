@@ -516,12 +516,12 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
     const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells
     for (uint64_t i = 0; i < qsa + (draft ? 1 : 0); ++i) {
         const auto& st = i == qsa ? *draft : owned(ss, (size_t) i);
-        const size_t n = conversation_kv_bytes(st, g, upto, i != qsa);
+        const size_t n = conversation_kv_bytes(st, g, upto, true);
         if (!n || !add(bytes, n)) {
             // #4384: say which part and why - the estimate itself only goes to zero; the capture's check has the reason
             std::string why;
             size_t unused = 0;
-            if (!n) (void) conversation_kv_capture_bytes(ConversationKv{}, st, g, upto, i != qsa, unused, why);
+            if (!n) (void) conversation_kv_capture_bytes(ConversationKv{}, st, g, upto, true, unused, why);
             const std::string what = std::string("invalid or overflowing K/V byte estimate (") +
                                      (i == qsa ? std::string("the draft part") : "layer " + std::to_string(i)) +
                                      (why.empty() ? std::string() : ": " + why) + ")";
@@ -541,8 +541,9 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
         reuse.unchanged_tokens > reuse.captured_tokens || reuse.unchanged_tokens > int64_t(view.ids.size()))
         return fail(error, "invalid retained K/V prefix");
     for (size_t i = 0; i < layers; ++i) {
-        const bool index = i < owned_qsa(ss);
-        const auto& st = index ? owned(ss, i) : *draft;
+        const bool is_draft = i >= owned_qsa(ss);
+        const bool index = true;
+        const auto& st = is_draft ? *draft : owned(ss, i);
         if (!conversation_kv_validate(reuse.kv[i], st, g, reuse.captured_tokens, index, error)) return false;
         const size_t fresh = conversation_kv_bytes(st, g, int64_t(view.ids.size()), index);
         size_t retained = 0;
@@ -632,7 +633,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         return conversation_kv_bytes(q, g, upto, idx);
     };
     for (size_t j = 0; j < layers; ++j) kv_need += stage_bytes(owned(ss, j), true);
-    if (draft) kv_need += stage_bytes(*draft, false);
+    if (draft) kv_need += stage_bytes(*draft, true);
     const bool staged = conversation_park_async_begin(kv_need);
     const auto p4 = now();
     struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
@@ -676,7 +677,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     }
     // The draft's final cell may not have been computed when the output cap was
     // reached. Refresh that page even when the main prefix continued unchanged.
-    if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
+    if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, true, error,
                                        std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
     abandon.on = false;
     if (staged && !conversation_park_async_launch(error)) return false;
@@ -717,7 +718,7 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     std::vector<SessionKvSource> out(layers + (draft ? 1 : 0));
     for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_source(out[j], owned(ss, j), g, upto, true, error)) return false;
-    if (draft && !conversation_kv_source(out.back(), *draft, g, upto, false, error)) return false;
+    if (draft && !conversation_kv_source(out.back(), *draft, g, upto, true, error)) return false;
     meta = std::move(captured);
     sources = std::move(out);
     return true;
@@ -750,7 +751,7 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     }
     if (draft) {
         const int64_t dupto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(draft->max_cells, 0));
-        if (!conversation_kv_part_sizes(*draft, g, dupto, false, l.max_kv_bytes.back(), error)) return false;
+        if (!conversation_kv_part_sizes(*draft, g, dupto, true, l.max_kv_bytes.back(), error)) return false;
     }
     limits = std::move(l);
     return true;
@@ -771,7 +772,7 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_validate(image.kv[j], owned(ss, j), g, upto, true, error)) return false;
-    return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error);
+    return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, true, error);
 }
 
 bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }
@@ -907,7 +908,7 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     for (size_t j = 0; j < owned_qsa(ss); ++j)
         if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
             return ConversationRestore::transfer_failed;
-    if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
+    if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, true, error)) ||
         !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
     return ConversationRestore::restored;
 }
@@ -980,7 +981,7 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
     for (size_t j = 0; j < owned_qsa(ss); ++j)
         if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
             return ConversationRestore::transfer_failed;
-    if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error))
+    if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, true, error))
         return ConversationRestore::transfer_failed;
     return ConversationRestore::restored;
 }

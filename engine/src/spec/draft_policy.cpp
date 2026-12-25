@@ -963,12 +963,33 @@ double DraftPolicy::draft_rate(double p) const {
     return (pa_ok_[b] + kPriorN * centre) / (pa_n_[b] + kPriorN);
 }
 
+namespace {
+bool mtp_rule_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_MTP_RULE"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+}  // namespace
+
+double DraftPolicy::draft_rule_chance(int depth, double p) const {
+    const int d = std::clamp(depth, 0, kMaxT - 1);
+    const double pc = std::clamp(p, 0.01, 0.99);
+    const double hist = (depth_ok_[(size_t) d] + 2.4) / (depth_n_[(size_t) d] + 3.4);
+    const double hc = std::clamp(hist, 0.02, 0.98);
+    const double x = 0.35 * std::log(hc / (1.0 - hc)) + 0.65 * std::log(pc / (1.0 - pc));
+    return 1.0 / (1.0 + std::exp(-x));
+}
+
 void DraftPolicy::observe_probs(const float* p, int n, int accepted) {
     // draft j was reached when the drafts before it held; it held when j < accepted
+    const bool rule = mtp_rule_on();
     for (int j = 0; j < n && j <= accepted; ++j) {
         const int b = p_bucket(p[j]);
         pa_ok_[b] = kCalDecay * pa_ok_[b] + (j < accepted ? 1.0 : 0.0);
         pa_n_[b] = kCalDecay * pa_n_[b] + 1.0;
+        if (rule && j < kMaxT) {
+            depth_ok_[(size_t) j] = 0.95 * depth_ok_[(size_t) j] + (j < accepted ? 1.0 : 0.0);
+            depth_n_[(size_t) j] = 0.95 * depth_n_[(size_t) j] + 1.0;
+        }
     }
 }
 
@@ -978,7 +999,8 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
         st = ChainState{};
         st.best_v = 1.0 / cost_ms(1);
     }
-    const double a = draft_rate(p);
+    const bool rule = mtp_rule_on();
+    const double a = rule ? draft_rule_chance(idx, p) : draft_rate(p);
     st.q *= a;
     st.e += st.q;
     const int rows = idx + 2;
@@ -994,9 +1016,10 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
     st.kept = st.best_rows - 1;
     if (rows + 1 > cap) return false;                       // no row left for another draft
     // one or two more drafts, each as likely to hold as this one did, could they beat the best width so far?
-    const double v1 = (st.e + st.q * a) / cost_ms(rows + 1);
-    const double v2 = rows + 2 <= cap ? (st.e + st.q * a + st.q * a * a) / cost_ms(rows + 2) : 0.0;
-    return std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a >= 0.15);
+    const double a1 = rule ? draft_rule_chance(idx + 1, p) : a;
+    const double v1 = (st.e + st.q * a1) / cost_ms(rows + 1);
+    const double v2 = rows + 2 <= cap ? (st.e + st.q * a1 + st.q * a1 * a1) / cost_ms(rows + 2) : 0.0;
+    return std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a1 >= 0.15);
 }
 
 double DraftPolicy::chain_rate(int match) const {

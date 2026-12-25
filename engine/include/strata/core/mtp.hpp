@@ -13,9 +13,9 @@
 // Runtime choices, each a trade of exactness for simplicity that only affects DRAFT quality, never the output
 // (the verify window decides every emitted token):
 //   * the large projections run as Q8_0 through the multi-column MMVQ (`tools/mtp_rt.py` quantizes them);
-//   * the attention is DENSE over every cell the layer has seen - identical to the model's sparse selection
-//     below 2,051 cells - so speculative cells (draft steps, rejected window rows) never touch indexer state and
-//     are simply overwritten when their positions are processed again;
+//   * the attention is DENSE over the window by default (identical to the model's sparse selection below
+//     2,051 cells).  With the converted indexer tensors it runs the ring-aware QSA indexer over the last
+//     window cells and attends only the selected cells; STRATA_MTP_INDEXER=0 keeps the dense path.
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
@@ -247,6 +247,9 @@ public:
     }
     /// The cells the draft layer attends to (0 = every cell), as load() settled it.
     int64_t window() const { return window_; }
+    /// True when the drafter has its QSA indexer weights and runs sparse window selection.
+    bool indexer_on() const { return idx_on_; }
+    bool indexer_ready() const { return idx_ready_; }
     /// KVA: call before load().  The draft layer's attention then reads its cell range through a floor, which stays 0
     /// (the plain window, cell for cell) until set_cell_floor() raises it.  Off (the default): the code is 0.2.6's.
     void enable_cell_floor(bool on) { floor_on_ = on; }
@@ -290,9 +293,13 @@ private:
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
-    bool capture_round(int T, bool coupled, std::string& err);
-    bool capture_step(int j, bool coupled, std::string& err);
+    static constexpr int kAttnBuckets = 3;   // short-context MTP attention caps (2048, 4096, 8192); default: cap_
+    bool capture_round(int T, bool coupled, std::string& err, int bucket = -1);
+    bool capture_step(int j, bool coupled, std::string& err, int bucket = -1);
     cudaGraphExec_t step_exec_[9] = {};
+    cudaGraphExec_t round_exec_b_[9][kAttnBuckets] = {};
+    cudaGraphExec_t step_exec_b_[9][kAttnBuckets] = {};
+    int64_t attn_cap_now_ = 0;
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
@@ -395,6 +402,17 @@ private:
     int64_t n_dvocab_ = 0;
     std::string rt_dir_;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
+    bool idx_ready_ = false, idx_on_ = false, idx_reuse_ = false, idx_skip_select_ = false, idx_skip_append_ = false;
+    int64_t idx_cap_ = 0, idx_max_blocks_ = 0;
+    int32_t* idx_step_ = nullptr;       // local step rows (T * 4)
+    int32_t* idx_off_ = nullptr;        // per-row cell offset in the ring
+    int32_t* idx_ids_ = nullptr;        // selected global cell ids (T * idx_cap_)
+    int32_t* idx_local_ids_ = nullptr;  // one-row topk scratch
+    float* idx_raw_ = nullptr;        // indexer raw keys (T * 128)
+    float* idx_q_ = nullptr;            // indexer queries (T * 4 * 128)
+    float* idx_scores_ = nullptr;       // block scores scratch (idx_max_blocks_)
+    bool indexer_select(const QsaState& st, const int32_t* global_step, const float* q_idx,
+                        int32_t* local_step, int32_t* ids, cudaStream_t cs, std::string& err) const;
     int64_t cell_floor_ = 0;    // KVA: no draft cell below this one is read or built (set_cell_floor)
     bool floor_on_ = false;     // enable_cell_floor: the attention goes through window_ids_floor
     int32_t *h_floor_ = nullptr, *m_floor_ = nullptr;   // the floor, mapped: the kernel reads it when it runs

@@ -26,6 +26,9 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/mtp_indexer.hpp"
+#include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -224,6 +227,8 @@ MtpDrafter::~MtpDrafter() {
     if (dense4_) cudaFree(dense4_);
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
+    for (auto& a : round_exec_b_) for (auto& e : a) if (e) cudaGraphExecDestroy(e);
+    for (auto& a : step_exec_b_) for (auto& e : a) if (e) cudaGraphExecDestroy(e);
     for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& kv : bm_graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -651,6 +656,24 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (floor_on_ && !mapped(64, (void**) &h_floor_, (void**) &m_floor_)) { err = "mtp: the window floor does not fit"; return false; }
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
+    idx_ready_ = f32("self_attn.indexer.q_norm.weight") != nullptr && f32("self_attn.indexer.k_norm.weight") != nullptr &&
+                 bf16("self_attn.indexer.q_proj.weight") != nullptr && bf16("self_attn.indexer.k_proj.weight") != nullptr;
+    const char* idx_env = std::getenv("STRATA_MTP_INDEXER");
+    const bool idx_enabled = idx_env == nullptr || std::atoi(idx_env) != 0;
+    idx_on_ = idx_ready_ && !floor_on_ && window_ > 0 && idx_enabled;
+    const char* reuse_env = std::getenv("STRATA_MTP_INDEXER_REUSE");
+    idx_reuse_ = idx_on_ && (reuse_env == nullptr || std::atoi(reuse_env) != 0);
+    if (idx_on_) {
+        const int64_t sel = std::min<int64_t>(window_, s.idx_top_k + s.idx_block - 1);
+        idx_cap_ = ((sel + 63) / 64) * 64;
+        idx_max_blocks_ = window_ / s.idx_block + 2;
+    }
+    if (idx_ready_) {
+        const int64_t sel_cap = idx_on_ ? idx_cap_ : (((std::min<int64_t>(window_, s.idx_top_k + s.idx_block - 1) + 63) / 64) * 64);
+        std::fprintf(stderr, "strata mtp: QSA ring indexer %s%s (window %lld, ring blocks %lld, selection cap %lld)\n",
+                     idx_on_ ? "on" : "off (STRATA_MTP_INDEXER=0)", idx_on_ && idx_reuse_ ? "+reuse" : "",
+                     (long long) window_, (long long) st_.idx_ring_blocks, (long long) sel_cap);
+    }
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
@@ -677,6 +700,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
         attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
+        if (idx_on_) {
+            idx_raw_ = b.take<float>(T * 128);
+            idx_q_ = b.take<float>(T * 4 * 128);
+            idx_step_ = b.take<int32_t>(T * 4);
+            idx_off_ = b.take<int32_t>(T);
+            idx_ids_ = b.take<int32_t>(T * (uint64_t) idx_cap_);
+            idx_local_ids_ = b.take<int32_t>((uint64_t) idx_cap_);
+            idx_scores_ = b.take<float>((uint64_t) idx_max_blocks_);
+        }
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
         sample_ = b.take<float>(T * N);
@@ -1435,6 +1467,17 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                     kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
                                    vcur_ + t * NKV * HD, s, cs, &st_.host);
             }
+        if (idx_on_ && !idx_skip_append_) {
+            const uint16_t* wp_idx_k = bf16("self_attn.indexer.k_proj.weight");
+            for (int t = 0; t < T; ++t) {
+                f32_to_bf16_bulk(mixed_ + (size_t) t * N, x_bf16_, N, cs);
+                bf16_gemv(x_bf16_, wp_idx_k, idx_raw_ + (size_t) t * 128, N, 128, cs);
+            }
+            const float* w_ikn = f32("self_attn.indexer.k_norm.weight");
+            const int64_t ring_blocks = st_.idx_ring_blocks > 0 ? st_.idx_ring_blocks : (st_.max_cells / s.idx_block + 1);
+            mtp_indexer_append_steps(idx_raw_, pos, (int) NH, T, 0, w_ikn, EPS, st_.idx_tail, st_.idx_dead,
+                                     st_.idx_pooled, ring_blocks, s, st_.max_cells, rope_scaling(), cs);
+        }
         g_mp.stamp(4, cs);
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
@@ -1449,6 +1492,24 @@ void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, 
     native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
     if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);
     else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
+}
+
+bool MtpDrafter::indexer_select(const QsaState& st, const int32_t* global_step, const float* q_idx,
+                                 int32_t* local_step, int32_t* ids, cudaStream_t cs, std::string& err) const {
+    using namespace strata::kernels;
+    const QsaShapes s = shapes_of(*g_);
+    try {
+        const int64_t ring_blocks = st.idx_ring_blocks > 0 ? st.idx_ring_blocks : (st.max_cells / s.idx_block + 1);
+        mtp_indexer_local_step(global_step, 1, window_, s, local_step, idx_off_, cs);
+        mtp_indexer_scores(st.idx_pooled, st.idx_dead, q_idx, global_step, ring_blocks, window_ / s.idx_block,
+                           idx_max_blocks_, s, idx_scores_, cs);
+        qsa_block_topk(idx_scores_, local_step, 1, idx_max_blocks_, idx_cap_, s, idx_local_ids_, cs);
+        mtp_indexer_offset_ids(idx_local_ids_, local_step, idx_off_, 1, idx_cap_, s, ids, cs);
+    } catch (const std::exception& e) {
+        err = std::string("mtp indexer: ") + e.what();
+        return false;
+    }
+    return true;
 }
 
 bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
@@ -1483,15 +1544,30 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos, cs);
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
+        if (idx_on_ && !idx_skip_select_) {
+            const uint16_t* wp_idx_q = bf16("self_attn.indexer.q_proj.weight");
+            f32_to_bf16_bulk(mixed_, x_bf16_, N, cs);
+            bf16_gemv(x_bf16_, wp_idx_q, idx_q_, N, 4 * 128, cs);
+            norm_rope(idx_q_, f32("self_attn.indexer.q_norm.weight"), 4, 128, pos, cs);
+            if (!indexer_select(st_, step, idx_q_, idx_step_, idx_ids_, cs, err)) return false;
+        }
         g_mp.stamp(5, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
-        if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
-            window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
-        else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+        if (!idx_on_) {
+            if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
+                window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
+            else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+        }
         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
         static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-        if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
-        qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        if (idx_on_) {
+            if (!(split_attn && qsa_decode_attn_split(qcur_, pools, idx_ids_, idx_step_, idx_cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
+                qsa_decode_attn_batch(qcur_, pools, idx_ids_, idx_step_, idx_cap_, s, attn_scratch_, attn_, T, cs);
+        } else {
+            const int64_t attn_cap = attn_cap_now_ > 0 && attn_cap_now_ < cap_ ? attn_cap_now_ : cap_;
+            if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
+                qsa_decode_attn_batch(qcur_, pools, ident_, step, attn_cap, s, attn_scratch_, attn_, T, cs);
+        }
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         g_mp.stamp(6, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
@@ -1762,14 +1838,21 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
-bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
-    cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
+static int64_t mtp_attn_bucket_cap(int bucket) {
+    static constexpr int64_t caps[3] = {2048, 4096, 8192};
+    return bucket >= 0 && bucket < 3 ? caps[bucket] : 0;
+}
+
+bool MtpDrafter::capture_round(int T, bool coupled, std::string& err, int bucket) {
+    cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : (bucket >= 0 ? round_exec_b_[T][bucket] : round_exec_[T]);
     if (exec) return true;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     g_mp.init();   // (its allocation before the capture)
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     g_mp.base = 0;
+    const int64_t old_cap_now = attn_cap_now_;
+    attn_cap_now_ = mtp_attn_bucket_cap(bucket);
     bool ok = true;
     // coupled or penalty-aware argmax: the request's chain and the penalty history's base, for this round's drafts
     const bool pen_arg = !coupled && mtp_penalty_env() && coupled_ok_ && !force_on_;
@@ -1804,13 +1887,14 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
+    attn_cap_now_ = old_cap_now;
     return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
-bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
-    cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
+bool MtpDrafter::capture_step(int j, bool coupled, std::string& err, int bucket) {
+    cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : (bucket >= 0 ? step_exec_b_[j][bucket] : step_exec_[j]);
     if (exec) return true;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
@@ -1818,6 +1902,8 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     const bool pen_arg = !coupled && mtp_penalty_env() && coupled_ok_ && !force_on_;
     g_mp.init();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    const int64_t old_cap_now = attn_cap_now_;
+    attn_cap_now_ = mtp_attn_bucket_cap(bucket);
     const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
                               {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
     copy_from_mapped_multi(in, 2, cs_);
@@ -1825,8 +1911,12 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     coupled_j_ = j;
     select_j_ = (coupled || pen_arg) ? -1 : j;
     fused_select_done_ = false;
+    idx_skip_select_ = false;
+    idx_skip_append_ = false;
     g_mp.base = j < kMpGraphs ? j : -1;
     bool ok = record_forward(1, row, cs_, err);
+    idx_skip_select_ = false;
+    idx_skip_append_ = false;
     coupled_rec_ = false;
     select_j_ = -1;
     if (ok && !fused_select_done_) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_,
@@ -1835,6 +1925,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
+    attn_cap_now_ = old_cap_now;
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
 }
 
@@ -2070,12 +2161,17 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
-    if (!capture_round(T, cp, err)) return false;
-    // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
-    // near the context's end the round drafts only the cells that exist
     const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
+    int mbucket = -1;
+    static const bool mtp_buckets = [] { const char* v = std::getenv("STRATA_MTP_ATTN_BUCKETS"); return v != nullptr && std::atoi(v) != 0; }();
+    if (!cp && mtp_buckets) {
+        const int64_t last_cell = p + a + std::max(0, max_steps - 1);
+        const int64_t width = window_ > 0 ? std::min<int64_t>(window_, last_cell + 1) : last_cell + 1;
+        if (width <= 2048) mbucket = 0; else if (width <= 4096) mbucket = 1; else if (width <= 8192) mbucket = 2;
+    }
+    if (!capture_round(T, cp, err, mbucket)) return false;
     for (int j = 1; j < max_steps; ++j)
-        if (!capture_step(j, cp, err)) return false;
+        if (!capture_step(j, cp, err, mbucket)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     auto put = [&](int row, int64_t cell) {
@@ -2117,12 +2213,12 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
     int n = 0;
     if (min_p <= 0.0f && !chain_rule_ && max_steps > 0) {
-        if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
+        if (cudaGraphLaunch(cp ? round_exec_c_[T] : (mbucket >= 0 ? round_exec_b_[T][mbucket] : round_exec_[T]), cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
         for (int j = 1; j < max_steps; ++j) {
-            if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
+            if (cudaGraphLaunch(cp ? step_exec_c_[j] : (mbucket >= 0 ? step_exec_b_[j][mbucket] : step_exec_[j]), cs_) != cudaSuccess) {
                 err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -2158,7 +2254,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (dt) g_dt.pre_ms += hms(t0);
         if (dt) cudaEventRecord(g_dt.eb[0], cs_);
         Clock::time_point tl = Clock::now();
-        if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
+        if (cudaGraphLaunch(cp ? round_exec_c_[T] : (mbucket >= 0 ? round_exec_b_[T][mbucket] : round_exec_[T]), cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -2187,7 +2283,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
             tl = Clock::now();
-            if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
+            if (cudaGraphLaunch(cp ? step_exec_c_[j] : (mbucket >= 0 ? step_exec_b_[j][mbucket] : step_exec_[j]), cs_) != cudaSuccess) {
                 err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -2622,6 +2718,21 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
                 kv_append_step(st.k_pool, st.v_pool, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
                                vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
         }
+        if (idx_on_) {
+            const uint16_t* wp_idx_k = bf16("self_attn.indexer.k_proj.weight");
+            for (int t = 0; t < T; ++t) {
+                f32_to_bf16_bulk(mixed_ + (size_t) t * N, x_bf16_, N, cs);
+                bf16_gemv(x_bf16_, wp_idx_k, idx_raw_ + (size_t) t * 128, N, 128, cs);
+            }
+            const float* w_ikn = f32("self_attn.indexer.k_norm.weight");
+            for (int t = 0; t < T; ++t) {
+                QsaState& st = *states[t];
+                const int64_t ring_blocks = st.idx_ring_blocks > 0 ? st.idx_ring_blocks : (st.max_cells / s.idx_block + 1);
+                mtp_indexer_append_steps(idx_raw_ + (size_t) t * 128, pos_d + t * NH, (int) NH, 1, 0, w_ikn, EPS,
+                                         st.idx_tail, st.idx_dead, st.idx_pooled, ring_blocks, s, st.max_cells,
+                                         rope_scaling(), cs);
+            }
+        }
     } catch (const std::exception& e) {
         err = std::string("mtp batch front: ") + e.what();
         return false;
@@ -2665,24 +2776,41 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
 
-        // ---- per-slot dense attention (dual-track: fused qsa_decode_attn_slots when available, else sequential per-row on attn_scratch_)
-        if (window_ > 0) window_ids(step_d, T, (int) window_, ident_, cap_, cs);
+        // ---- per-slot attention over the selected window cells
+        if (idx_on_) {
+            const uint16_t* wp_idx_q = bf16("self_attn.indexer.q_proj.weight");
+            for (int t = 0; t < T; ++t) {
+                f32_to_bf16_bulk(mixed_ + (size_t) t * N, x_bf16_, N, cs);
+                bf16_gemv(x_bf16_, wp_idx_q, idx_q_ + (size_t) t * 4 * 128, N, 4 * 128, cs);
+            }
+            const float* w_iqn = f32("self_attn.indexer.q_norm.weight");
+            for (int t = 0; t < T; ++t) {
+                norm_rope(idx_q_ + (size_t) t * 4 * 128, w_iqn, 4, 128, pos_d + t * NH, cs);
+                if (!indexer_select(*states[t], step_d + t * 4, idx_q_ + (size_t) t * 4 * 128,
+                                    idx_step_ + t * 4, idx_ids_ + (size_t) t * (size_t) idx_cap_, cs, err))
+                    return false;
+            }
+        }
+        if (!idx_on_ && window_ > 0) window_ids(step_d, T, (int) window_, ident_, cap_, cs);
         QsaAttnSlotPools sp{};
         for (int t = 0; t < T; ++t) sp.p[t] = qsa_attn_pools(*states[t]);
         static const bool split_attn = [] {
             const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN");
             return v != nullptr && std::atoi(v) != 0;
         }();
+        const int64_t sel_cap = idx_on_ ? idx_cap_ : cap_;
+        const int32_t* sel_ids = idx_on_ ? idx_ids_ : ident_;
+        const int32_t* sel_steps = idx_on_ ? idx_step_ : step_d;
         const bool fused_attn = !split_attn && bm_attn_scratch_ != nullptr &&
-                                qsa_decode_attn_slots(qcur_, sp, ident_, step_d, cap_, s, bm_attn_scratch_, attn_, T, cs);
+                                qsa_decode_attn_slots(qcur_, sp, sel_ids, sel_steps, sel_cap, s, bm_attn_scratch_, attn_, T, cs);
         if (!fused_attn) {
             for (int t = 0; t < T; ++t) {
                 if (!(split_attn && qsa_decode_attn_split(qcur_ + (size_t) t * NH * HD, sp.p[t],
-                                                          ident_ + (size_t) t * (size_t) cap_, step_d + t * 4, cap_, s,
+                                                          sel_ids + (size_t) t * (size_t) sel_cap, sel_steps + t * 4, sel_cap, s,
                                                           attn_scratch_, (uint64_t) attn_scratch_floats_,
                                                           attn_ + (size_t) t * NH * HD, 1, cs)))
-                    qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, sp.p[t], ident_ + (size_t) t * (size_t) cap_,
-                                          step_d + t * 4, cap_, s, attn_scratch_, attn_ + (size_t) t * NH * HD, 1, cs);
+                    qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, sp.p[t], sel_ids + (size_t) t * (size_t) sel_cap,
+                                          sel_steps + t * 4, sel_cap, s, attn_scratch_, attn_ + (size_t) t * NH * HD, 1, cs);
             }
         }
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);

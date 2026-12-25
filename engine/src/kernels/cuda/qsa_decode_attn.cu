@@ -7,6 +7,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #if !defined(__HIPCC__)
 #include "qsa_attn_sm60.cuh"
+#include "qsa_attn_sm60_union.cuh"
 #endif
 #if defined(STRATA_HIP_GFX906)
 #include "strata/kernels/gfx_arch.hpp"
@@ -1144,6 +1145,9 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 #if !defined(__HIPCC__)
     if constexpr ((G == 8 || G == 12) && HD == 256 && KV_Q8_GROUP == 64) {
         if (attn_kv_mode(pools) == 1 && !lane_cell_attn() && sm60_attn::sm60_hfma2_attn_enabled()) {
+            if (G == 8 && n_q >= 96 && n_q <= 2147483646 && sm60_attn::sm60_union_enabled() &&
+                sm60_attn::launch_sm60_hfma2_union_batch(q, pools, ids, steps, cap, s, attn, n_q, st))
+                return;
             sm60_attn::launch_sm60_hfma2_batch<G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, st);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) {
