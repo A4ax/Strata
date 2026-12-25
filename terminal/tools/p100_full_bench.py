@@ -1,7 +1,11 @@
-import json, time, random, re, urllib.request, sys
+import json, os, time, random, re, urllib.request, sys
 from pathlib import Path
 
-D = "/home/terra/strata-data/qwen4-35b-q4kxl"
+D = (
+    os.environ.get("P100_DATA_DIR")
+    or os.environ.get("DATA_DIR")
+    or os.path.join(os.path.expanduser("~"), "strata-data", "qwen4-35b-q4kxl")
+)
 KEY = open(D + "/api-key.txt").read().strip()
 LOG = D + "/qwen4-35b-q4kxl.log"
 CORPUS = Path("/tmp/p100_bench_corpus.txt").read_text().split()
