@@ -22,10 +22,10 @@ services:
       stack: 67108864
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request,os; r=urllib.request.Request('http://127.0.0.1:${PORT}/v1/models', headers={'Authorization':'Bearer '+os.environ['STRATA_API_KEY']}); urllib.request.urlopen(r, timeout=5)\""]
-      interval: 30s
+      interval: 10s
       timeout: 10s
-      retries: 5
-      start_period: 180s
+      retries: 12
+      start_period: 420s
     command:
       - ${STRATA_DIR}/.venv/bin/python
       - ${STRATA_DIR}/terminal/serve/server.py

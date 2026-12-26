@@ -151,6 +151,28 @@ First start loads the model + fills the expert cache (a few minutes). Expect:
   It is **not** in this repo. A pack built in step 3 gets the stock Qwen4 chat template,
   so output style/persona may differ; speed is the same.
 
+### Optional: faster cold start (host tuning only)
+
+A cold start spends most of its time reading the PLE/Engram table and expert files
+from disk. The optional tuning script preloads those files sequentially before Docker
+starts, sets CPU governors to `performance`, and raises readahead on the root disk.
+It does **not** modify the engine, model files, quantization, expert profile or config.
+
+```bash
+sudo DATA_DIR="$DATA_DIR" ./scripts/setup-startup-tuning.sh
+sudo reboot
+```
+
+On the reference SATA-SSD P100 host this cut cold boot-to-ready by roughly 30 seconds
+(PLE lock time dropped from ~165 s to ~0 s, with the preload itself taking ~140 s before
+Docker starts). The remaining limit is disk throughput; an NVMe drive is the real
+upgrade. A warm container restart reuses the PLE page cache automatically. To undo the
+host tuning, run the rollback commands printed by the script.
+
+The Compose healthcheck uses `start_period: 420s`, `interval: 10s`, `retries: 12` so a
+normal 5-7 minute cold load is not marked unhealthy; it does not affect engine
+readiness or model output.
+
 ## Files
 
 | File | Purpose |
