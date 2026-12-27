@@ -661,8 +661,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     const char* idx_env = std::getenv("STRATA_MTP_INDEXER");
     const bool idx_enabled = idx_env == nullptr || std::atoi(idx_env) != 0;
     idx_on_ = idx_ready_ && !floor_on_ && window_ > 0 && idx_enabled;
-    const char* reuse_env = std::getenv("STRATA_MTP_INDEXER_REUSE");
-    idx_reuse_ = idx_on_ && (reuse_env == nullptr || std::atoi(reuse_env) != 0);
     if (idx_on_) {
         const int64_t sel = std::min<int64_t>(window_, s.idx_top_k + s.idx_block - 1);
         idx_cap_ = ((sel + 63) / 64) * 64;
@@ -670,8 +668,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     if (idx_ready_) {
         const int64_t sel_cap = idx_on_ ? idx_cap_ : (((std::min<int64_t>(window_, s.idx_top_k + s.idx_block - 1) + 63) / 64) * 64);
-        std::fprintf(stderr, "strata mtp: QSA ring indexer %s%s (window %lld, ring blocks %lld, selection cap %lld)\n",
-                     idx_on_ ? "on" : "off (STRATA_MTP_INDEXER=0)", idx_on_ && idx_reuse_ ? "+reuse" : "",
+        std::fprintf(stderr, "strata mtp: QSA ring indexer %s (window %lld, ring blocks %lld, selection cap %lld)\n",
+                     idx_on_ ? "on" : "off (STRATA_MTP_INDEXER=0)",
                      (long long) window_, (long long) st_.idx_ring_blocks, (long long) sel_cap);
     }
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
@@ -1467,7 +1465,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                     kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
                                    vcur_ + t * NKV * HD, s, cs, &st_.host);
             }
-        if (idx_on_ && !idx_skip_append_) {
+        if (idx_on_) {
             const uint16_t* wp_idx_k = bf16("self_attn.indexer.k_proj.weight");
             for (int t = 0; t < T; ++t) {
                 f32_to_bf16_bulk(mixed_ + (size_t) t * N, x_bf16_, N, cs);
@@ -1544,7 +1542,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos, cs);
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
-        if (idx_on_ && !idx_skip_select_) {
+        if (idx_on_) {
             const uint16_t* wp_idx_q = bf16("self_attn.indexer.q_proj.weight");
             f32_to_bf16_bulk(mixed_, x_bf16_, N, cs);
             bf16_gemv(x_bf16_, wp_idx_q, idx_q_, N, 4 * 128, cs);
@@ -1911,12 +1909,8 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err, int bucket)
     coupled_j_ = j;
     select_j_ = (coupled || pen_arg) ? -1 : j;
     fused_select_done_ = false;
-    idx_skip_select_ = false;
-    idx_skip_append_ = false;
     g_mp.base = j < kMpGraphs ? j : -1;
     bool ok = record_forward(1, row, cs_, err);
-    idx_skip_select_ = false;
-    idx_skip_append_ = false;
     coupled_rec_ = false;
     select_j_ = -1;
     if (ok && !fused_select_done_) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_,

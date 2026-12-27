@@ -402,7 +402,7 @@ private:
     int64_t n_dvocab_ = 0;
     std::string rt_dir_;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
-    bool idx_ready_ = false, idx_on_ = false, idx_reuse_ = false, idx_skip_select_ = false, idx_skip_append_ = false;
+    bool idx_ready_ = false, idx_on_ = false;
     int64_t idx_cap_ = 0, idx_max_blocks_ = 0;
     int32_t* idx_step_ = nullptr;       // local step rows (T * 4)
     int32_t* idx_off_ = nullptr;        // per-row cell offset in the ring

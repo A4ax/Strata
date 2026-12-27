@@ -361,6 +361,13 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
   no-ops on other GPUs).
 - Stock Strata v0.2.25 on the same P100 is slower; this speed depends on this
   patchset + the exact env/config + the trace profile.
+- **Deterministic decode mode:** `--adapt-swaps 0` (freeze expert residency; also
+  remove `--expert-profile-save`) and `STRATA_PREFILL_CPU_SHARE=0` (disable the CPU
+  prompt share path) make repeated greedy requests produce the same tokens. CPU and
+  GPU expert arithmetic differ in the last bits, so adaptive residency and the CPU
+  prompt share otherwise make outputs/benchmarks vary between runs. The cost is a
+  lower short-prompt prefill (~600–620 tok/s at 1k instead of ~825) and up to ~5%
+  lower long-context decode; long-prompt prefill and 1M context are unchanged.
 
 ## Credits / license
 
