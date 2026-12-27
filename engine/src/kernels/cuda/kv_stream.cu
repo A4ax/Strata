@@ -789,6 +789,16 @@ void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void*
 void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                      int64_t n_slots, const QsaShapes& s, void* stream) {
     const Runs r = runs_of(slots, host, fmt, s);
+    if (host.ring_slots > 0) {   // ring-sized host: block b lives at host slot b % ring_slots
+        for (int64_t b = b0; b < b1; ++b) {
+            const int64_t sl = b % n_slots, hs = b % host.ring_slots;
+            for (int a = 0; a < r.n; ++a)
+                if (strata::core::copy_split_async(r.dst[a] + sl * r.len[a], r.src[a] + hs * r.len[a],
+                                                   (size_t) r.len[a], (cudaStream_t) stream) != cudaSuccess)
+                    check("ring restore");
+        }
+        return;
+    }
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
         for (int a = 0; a < r.n; ++a)

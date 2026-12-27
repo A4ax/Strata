@@ -214,8 +214,8 @@ tokenizer has a private identity chat template (`chat_template.jinja`) in its da
 pack; it is **not** in this repo, so a fresh pack uses the stock Qwen4 template
 (output persona may differ; speed is the same).
 
-Key config flags: `--prefill auto:32768 --max-context 1048576 --kv int8 --kv-resident
-20480 --ple-io ram --vram-reserve-mib 448 --pcie-frac 0 --mtp mtp-1207/rt-iq4nl
+Key config flags: `--prefill 33792 --max-context 1048576 --kv int8 --kv-resident
+20480 --ple-io ram --vram-reserve-mib 960 --pcie-frac 0 --mtp mtp-1207/rt-iq4nl
 --mtp-hnorm stream --mtp-q4 all --spec-min-p 0.70 --spec 8 --draft-conf 0.45
 --lookup-chain 2 --conversation-cache-mib 4096 --conversation-cache-slots 4
 --conversation-cache-min-tokens 1024 --vision --prompt-cache-every 2048 --prompt-cache 8
@@ -245,7 +245,7 @@ avoids the timing-dependent auto share:
   "STRATA_SELECT_LONG": "1",
   "STRATA_SELECT_LONG_AT": "65536",
   "STRATA_SELECT_HFMA2_NB": "64",
-  "STRATA_SCORES_DX_HFMA2": "1",
+  "STRATA_SCORES_DX_HFMA2": "0",
   "STRATA_ARGMAX_ROWS_SM70": "1",
   "STRATA_VERIFY_DEVICE_HITS": "1",
   "STRATA_SH_STREAM": "1",
@@ -323,9 +323,11 @@ avoids the timing-dependent auto share:
   - Transparent huge pages for the pinned 19.92 GiB expert arena (`STRATA_NO_ARENA_THP`
     unset; 20.9 GiB AnonHugePages): decode CPU-expert host time roughly halved in
     profile (2.24 → 1.22 ms/window on the same test) and decode wall improved.
-  - QSA HFMA2 scorer now preconverts pooled keys and queries to half2 once per call
-    (bit-identical scores; select 1022 → 972 ms at 59k); top-k PER ladder extended with
-    `<16>/<24>/<32>` buckets; F6 shift UB fixed.
+  - QSA HFMA2 prompt scorer now preconverts pooled keys and queries to half2 once per
+    call (select 1022 → 972 ms at 59k); top-k PER ladder extended with
+    `<16>/<24>/<32>` buckets; F6 shift UB fixed. The long-context decode HFMA2 `dx`
+    scorer is lossy (FP16 operands/accumulation), so the shipped config keeps the
+    bit-identical f32 scorer (`STRATA_SCORES_DX_HFMA2=0`); HFMA2 is opt-in GP100 only.
   - DFlash2 width-aware block capture (`B = ndraft + 1`, optional
     `STRATA_DF2_BLOCK_ROWS`; default 8) and gated adaptive confidence policy
     (`STRATA_DF2_ADAPT`, off by default after prose/code regression).
@@ -364,14 +366,26 @@ avoids the timing-dependent auto share:
   patchset + the exact env/config + the trace profile.
 - **Deterministic decode mode:** `--adapt-swaps 0` (freeze expert residency; also
   remove `--expert-profile-save`) and a fixed `STRATA_PREFILL_CPU_SHARE=0.700`
-  make fresh greedy requests repeatable across restarts. Leaving either adaptive
+  make greedy requests repeatable under the same cache/config. Leaving adaptive
   residency or the auto CPU share active makes outputs vary between runs because
   CPU/GPU expert arithmetic differs in the last bits and timing changes the work
-  split. Fixed 0.700 restores short-prompt prefill to ~810 tok/s at 1k (vs ~825
-  with the auto share, ~615 with CPU share disabled) and ~1,950 tok/s long prefill;
-  long-context decode is ~107 tok/s at 64k. Resumed conversation-cache prompts can
-  still differ from fresh prefill runs and need determinism work in the cache
-  restore path. Long-prompt prefill and 1M context are unchanged.
+  split. Fixed 0.700 restores short-prompt prefill to ~810–832 tok/s at 1k (vs
+  ~825 with the auto share, ~615 with CPU share disabled) and ~1,950 tok/s long
+  prefill. Exact-repeat prompts bypass cached prefixes and run fresh prefill;
+  fresh requests also reset the MTP ring state so stale draft cells cannot alter
+  verify batch widths. Changing expert-cache size or kernel paths still changes
+  last-bit arithmetic and therefore some greedy tokens.
+- **2026-12-27 fixes/config:** config drift aligned to the template (GDN_CONVL2=2,
+  REFILL_DEFER=0, LFUSE_PARTIAL=1, P100_DQ_SIDE=0, routed stream depth32,
+  TOPK_WIDE_MIN=12288, prefill33792, reserve960); long-select graphs are
+  pre-captured during window warm-up (16 graph variants, no threshold capture
+  stalls; request-start VRAM stays above 512 MiB). The MTP mode-2 ring now keeps a
+  ring-sized pinned host K/V copy (~39 MB instead of ~1.1 GiB at 1M) with
+  ring-sized snapshots; MTP draft steps reuse the previous indexer selection
+  (`STRATA_MTP_INDEXER_REUSE=1`, saving ~7 indexer kernels per step after step 0).
+  Fresh 2026-12-27 benchmark (256 tokens, temp 0, needles exact): prefill/decode
+  1k **832.3 / 127.2**, 10.5k **1683.9 / 126.6**, 25k **1917.7 / 132.7**,
+  32k **1961.9 / 128.0**, 64k **1953.0 / 120.1** tok/s.
 
 ## Credits / license
 

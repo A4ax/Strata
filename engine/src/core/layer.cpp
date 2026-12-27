@@ -953,8 +953,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
     if (p.mode != 0) {
-        const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
-        const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
+        // Mode 2 (the drafter's ring) only ever reads the n_slots pages of its ring: keep the host copy ring-sized
+        // (~39 MB at a 32K window) instead of pinning the whole 1M-cell context (~1.1 GiB).
+        const int64_t host_pages = p.mode == 2 ? p.slots : pages;
+        const uint64_t hrows = (uint64_t) host_pages * s.n_head_kv * s.page_size;
+        const uint64_t bytes = (uint64_t) host_pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
         if ((h = kv_host_alloc(bytes)) == nullptr ||
@@ -970,6 +973,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.host_cpu_base = h;
         st.host_device_base = d;
         st.host_allocation_bytes = (size_t) bytes;
+        if (p.mode == 2) st.host.ring_slots = (int32_t) p.slots;
         Cursor hc{d};
         if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);

@@ -16625,6 +16625,12 @@ int main(int argc, char** argv) {
                     if (!((lookup_size_mask(o) >> t) & 1u)) continue;
                     bool no_vram = false;
                     if (!ver.prepare(t, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
+                    {
+                        bool lv_novram = false;
+                        if (!ver.prepare_long(t, lv_novram, werr)) {
+                            if (!lv_novram) { wok = false; break; }
+                        }
+                    }
                     const Clock::time_point t0 = Clock::now();
                     drive.d.layers = 0;
                     drive.d.experts = 0;
@@ -19405,6 +19411,12 @@ int main(int argc, char** argv) {
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
+            // An exact repeat of the previous prompt must use the fresh prefill path.  A cached prefix or a
+            // checkpoint resumes in a later chunk (or a short-read window), where the expert/share split and
+            // kernel association differ in the last bits and can change greedy tokens.  Multi-turn prompts
+            // (longer than live) keep the normal prefix reuse.
+            const bool repeat_live = live_ok && live.size() > (size_t) n &&
+                                     std::equal(ids.begin(), ids.end(), live.begin());
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
@@ -20333,6 +20345,12 @@ int main(int argc, char** argv) {
                 }
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
+            if (repeat_live && resume > 0) {
+                std::fprintf(stderr, "strata serve: exact-repeat fresh prefill (dropped %lld reused tokens)\n",
+                             (long long) resume);
+                resume = 0;
+                from_live = false;
+            }
             if (resume == 0) {
                 strata::core::session_zero(ss, g, nullptr, main_cs);
                 cudaStreamSynchronize(main_stream);
@@ -20341,6 +20359,7 @@ int main(int argc, char** argv) {
                     strata::core::session_zero(st->ss, g, nullptr, (void*) st->stream);
                     cudaStreamSynchronize(st->stream);
                 }
+                if (use_mtp) mtp.reset_state();
                 checks.clear();
             } else if (!from_live) {
                 ConvCheckpoint* c = nullptr;

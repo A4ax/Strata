@@ -112,6 +112,9 @@ public:
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
     void kv_restore(int64_t upto);
+    /// Fresh request: clear the drafter's own K/V and ring indexer state so no cell from a previous turn can
+    /// condition a draft (and through a wider verify batch, a greedy token).
+    void reset_state();
     /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
     /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
     uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const;
@@ -403,6 +406,8 @@ private:
     std::string rt_dir_;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     bool idx_ready_ = false, idx_on_ = false;
+    bool idx_reuse_ = false;          ///< STRATA_MTP_INDEXER_REUSE: draft steps > 0 reuse the previous step's selected cells
+    bool idx_skip_select_ = false;    ///< set while capturing/recording a reused step (its indexer selection is skipped)
     int64_t idx_cap_ = 0, idx_max_blocks_ = 0;
     int32_t* idx_step_ = nullptr;       // local step rows (T * 4)
     int32_t* idx_off_ = nullptr;        // per-row cell offset in the ring

@@ -3578,15 +3578,22 @@ static bool scores_dx_hfma2_enabled() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_SCORES_DX_HFMA2");
         if (v != nullptr && *v != '\0') return std::atoi(v);
-        int dev = 0, maj = 0, mnr = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-            maj == 6 && mnr == 0)
-            return 1;
-        return 0;
+        return -1;   // unset: Pascal GP100 (cc 6.0) only, checked per device below
     }();
-    return env > 0;
+    if (env <= 0) return false;   // opt-in only: f32 dx scorer is the default (bit-identical reference)
+    int dev = 0, maj = 0, mnr = 0;
+    const bool sm60 = cudaGetDevice(&dev) == cudaSuccess &&
+                      cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                      cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                      maj == 6 && mnr == 0;
+    if (!sm60) {
+        cudaGetLastError();
+        static std::atomic<bool> said_bad{false};
+        if (!said_bad.exchange(true))
+            std::fprintf(stderr, "qsa select: STRATA_SCORES_DX_HFMA2 is GP100 (cc 6.0) only; using the f32 dx scorer\n");
+        return false;
+    }
+    return true;
 }
 
 template <int NQ>
