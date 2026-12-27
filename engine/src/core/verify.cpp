@@ -5364,28 +5364,6 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
 #endif
 }
 
-bool Verifier::prepare_long(int T, bool& no_vram, std::string& err) {
-    no_vram = false;
-#if defined(STRATA_GPU_METAL)
-    (void) T; (void) err;
-    return true;
-#else
-    if (!select_long_on() || T < 1 || T > max_t_) return true;
-    if (next_ != nullptr || lb_ > 0) return true;
-    const OnDevice on_device(device_);
-    refresh_ar();
-    cudaGraphExec_t* ex = &(ar_off_ ? exec_nr_[1][T] : exec_[1][T]);
-    if (*ex != nullptr) return true;
-    const int saved = sel_long_;
-    sel_long_ = 1;
-    capture_oom_ = false;
-    const bool ok = capture(T, err);
-    no_vram = capture_oom_;
-    sel_long_ = saved;
-    return ok;
-#endif
-}
-
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                            std::string& err) {
     using namespace strata::kernels;

@@ -50,9 +50,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         error = "conversation snapshot: invalid K/V geometry";
         return false;
     }
-    int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
-    // A mode-2 ring's host copy holds only its n_slots pages (block % n_slots); snapshot the ring-sized image.
-    if (st.kv_mode == 2 && st.n_slots > 0) cells = st.n_slots * s.page_size;
+    const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
     const size_t per = st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                               : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
@@ -490,7 +488,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
         const size_t keep = i == 4 ? (index && st.idx_ring_blocks == 0 ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
-                                  : (st.kv_mode == 2 || !l.cells) ? 0 : (sizes[i] / size_t(l.cells)) * size_t(whole_cells);
+                                  : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (fast_host && i < 4) {
             if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
