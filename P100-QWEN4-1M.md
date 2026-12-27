@@ -52,7 +52,9 @@ HC/head fixes (HC down precomputes `gw_sh[T][HC]` in shared with launch bounds 3
 HC up uses COLS8, 256 blocks, for mode 13; `kq_dense_sm60` single-tile grid cap is
 `sm_count()*3` = 168 for Q6_K head/dense). An online DFlash2 window chooser is in
 the tree behind opt-in `STRATA_DF2_POLICY=1` (default off: it was unstable on
-low-acceptance 29k prompts). `STRATA_CPU_WARM=0` was tested neutral and kept at 4.
+low-acceptance 29k prompts). `STRATA_CPU_WARM=0` was tested neutral and is
+left off in the portable deploy template; `--aux-cpus auto` is used instead of
+hard-coded CPU IDs.
 
 ### Decode follow-up: native MTP vs DFlash2 (2026-12-23, same 1M/`int8` config)
 
@@ -285,7 +287,6 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
   "STRATA_GPU_ZERO_HITS": "1",
   "STRATA_EXPERT_I8": "0",
   "STRATA_KQ_EXPERT_SM60_F16": "1",
-  "STRATA_CPU_WARM": "4",
   "STRATA_P100_GROUP4": "1",
   "STRATA_P100_DM16": "1",
   "STRATA_PREFILL_ROUTED_STREAM": "1",
