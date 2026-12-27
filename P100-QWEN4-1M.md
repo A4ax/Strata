@@ -223,8 +223,9 @@ Key config flags: `--prefill auto:32768 --max-context 1048576 --kv int8 --kv-res
 
 The 67 environment switches are part of the result; the exact set is in
 `deploy/p100-qwen4-1m/qwen4-35b-q4kxl.docker.json.template` (and in the rendered
-config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
-(auto), with `CPU_SHARE_MAX=8192`, `CPU_SHARE_NT=192`, and `STREAM_MIN=8192`:
+config). CPU prefill share is pinned at `STRATA_PREFILL_CPU_SHARE=0.700` with
+`CPU_SHARE_MAX=8192`, `CPU_SHARE_NT=192`, and `STREAM_MIN=8192`; a fixed share
+avoids the timing-dependent auto share:
 
 ```json
 {
@@ -362,12 +363,15 @@ config). CPU prefill share is armed by leaving `STRATA_PREFILL_CPU_SHARE` unset
 - Stock Strata v0.2.25 on the same P100 is slower; this speed depends on this
   patchset + the exact env/config + the trace profile.
 - **Deterministic decode mode:** `--adapt-swaps 0` (freeze expert residency; also
-  remove `--expert-profile-save`) and `STRATA_PREFILL_CPU_SHARE=0` (disable the CPU
-  prompt share path) make repeated greedy requests produce the same tokens. CPU and
-  GPU expert arithmetic differ in the last bits, so adaptive residency and the CPU
-  prompt share otherwise make outputs/benchmarks vary between runs. The cost is a
-  lower short-prompt prefill (~600–620 tok/s at 1k instead of ~825) and up to ~5%
-  lower long-context decode; long-prompt prefill and 1M context are unchanged.
+  remove `--expert-profile-save`) and a fixed `STRATA_PREFILL_CPU_SHARE=0.700`
+  make fresh greedy requests repeatable across restarts. Leaving either adaptive
+  residency or the auto CPU share active makes outputs vary between runs because
+  CPU/GPU expert arithmetic differs in the last bits and timing changes the work
+  split. Fixed 0.700 restores short-prompt prefill to ~810 tok/s at 1k (vs ~825
+  with the auto share, ~615 with CPU share disabled) and ~1,950 tok/s long prefill;
+  long-context decode is ~107 tok/s at 64k. Resumed conversation-cache prompts can
+  still differ from fresh prefill runs and need determinism work in the cache
+  restore path. Long-prompt prefill and 1M context are unchanged.
 
 ## Credits / license
 
